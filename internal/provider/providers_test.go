@@ -480,4 +480,8 @@ func TestCleanupActionsDeduplicatesAndSkipsFailedOrDryRun(t *testing.T) {
 	if actions[0].ID != "brew" || actions[1].ID != "uv" || actions[2].ID != "composer" {
 		t.Fatalf("unexpected cleanup action order/IDs: %+v", actions)
 	}
+	prune, wipe := SplitCleanupActions(actions)
+	if len(prune) != 2 || len(wipe) != 1 || wipe[0].ID != "composer" {
+		t.Fatalf("unexpected split prune=%+v wipe=%+v", prune, wipe)
+	}
 }

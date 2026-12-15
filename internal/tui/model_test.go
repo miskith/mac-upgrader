@@ -368,3 +368,33 @@ func TestCacheCleanupPartialFailureAndTimeoutAndWarningDedup(t *testing.T) {
 		t.Fatalf("expected truncate to normalize newlines")
 	}
 }
+
+func TestSummaryCleanupRetryAndPruneVsFullWipeKeys(t *testing.T) {
+	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+	m := NewModel(Options{Providers: []core.Provider{p}, Runner: &stubCleanupRunner{}})
+	m.screen = ScreenSummary
+	m.results = []core.UpgradeResult{
+		{Update: core.Update{ProviderID: "brew-formula", Name: "jq"}, Success: true},
+		{Update: core.Update{ProviderID: "npm", Name: "typescript"}, Success: true},
+	}
+
+	view := m.View()
+	if !strings.Contains(view, "[c] prune old") || !strings.Contains(view, "[C] full wipe") {
+		t.Fatalf("expected both [c] prune and [C] full wipe hints in summary view, got:\n%s", view)
+	}
+
+	// Simulate failed cleanup -> cleanupDone must remain false so user can retry with c or C.
+	m.cleanupSeq = 1
+	next, _ := m.Update(cleanupDoneMsg{seq: 1, message: "Cache cleanup errors: brew", hasErr: true})
+	m = next.(Model)
+	if m.cleanupDone || !m.cleanupErr {
+		t.Fatalf("expected cleanupDone=false and cleanupErr=true on failure")
+	}
+
+	// Retry via 'C' should be allowed and start cleanupRunning again.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	m = next.(Model)
+	if !m.cleanupRunning || cmd == nil {
+		t.Fatalf("expected 'C' retry after failure to start cleanupRunning")
+	}
+}

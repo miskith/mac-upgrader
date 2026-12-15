@@ -170,6 +170,7 @@ type Model struct {
 	showSummaryErr bool
 	cleanupSeq     int
 	cleanupRunning bool
+	cleanupDone    bool
 	cleanupMessage string
 	cleanupErr     bool
 	statusBanner   string
@@ -318,6 +319,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.cancelActive()
 		m.cleanupRunning = false
+		m.cleanupDone = !msg.hasErr
 		m.cleanupMessage = msg.message
 		m.cleanupErr = msg.hasErr
 		return m, nil
@@ -690,6 +692,7 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.detectedReady = false
 		m.results = nil
 		m.cleanupRunning = false
+		m.cleanupDone = false
 		m.cleanupMessage = ""
 		m.cleanupErr = false
 		m.statusBanner = ""
@@ -707,14 +710,27 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.showSummaryErr = !m.showSummaryErr
 	case "c":
-		actions := m.cleanupActions()
-		if len(actions) > 0 && !m.opts.DryRun && !m.cleanupRunning && m.cleanupMessage == "" {
+		pruneActs, _ := provider.SplitCleanupActions(m.cleanupActions())
+		if len(pruneActs) > 0 && !m.cleanupRunning && !m.cleanupDone {
 			m.cancelActive()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			m.activeCancel = cancel
 			m.cleanupSeq++
 			m.cleanupRunning = true
-			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, actions)
+			m.cleanupErr = false
+			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, pruneActs)
+		}
+	case "C":
+		allActs := m.cleanupActions()
+		_, wipeActs := provider.SplitCleanupActions(allActs)
+		if len(wipeActs) > 0 && !m.cleanupRunning && !m.cleanupDone {
+			m.cancelActive()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			m.activeCancel = cancel
+			m.cleanupSeq++
+			m.cleanupRunning = true
+			m.cleanupErr = false
+			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, allActs)
 		}
 	}
 	return m, nil

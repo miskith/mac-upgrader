@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/miskith/mac-upgrader/internal/core"
+	"github.com/miskith/mac-upgrader/internal/provider"
 	"github.com/miskith/mac-upgrader/internal/selfinstall"
 )
 
@@ -131,8 +132,26 @@ func (m Model) renderHelp(iw int) string {
 		text = "Upgrading selected packages sequentially · ctrl+c abort"
 	case ScreenSummary:
 		text = "↑/↓ select · i inspect output · r rescan · enter/q quit"
-		if len(m.cleanupActions()) > 0 && !m.cleanupRunning && m.cleanupMessage == "" {
-			text = "c clear caches · " + text
+		if !m.cleanupRunning && !m.cleanupDone {
+			pruneActs, wipeActs := provider.SplitCleanupActions(m.cleanupActions())
+			var prefix []string
+			if len(pruneActs) > 0 {
+				if m.cleanupErr {
+					prefix = append(prefix, "c retry prune")
+				} else {
+					prefix = append(prefix, "c prune old caches")
+				}
+			}
+			if len(wipeActs) > 0 {
+				if m.cleanupErr {
+					prefix = append(prefix, "C retry full wipe")
+				} else {
+					prefix = append(prefix, "C full cache wipe")
+				}
+			}
+			if len(prefix) > 0 {
+				text = strings.Join(prefix, " · ") + " · " + text
+			}
 		}
 	}
 
@@ -713,20 +732,28 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	}
 
 	if m.cleanupRunning {
-		b.WriteString("\n" + m.spinner.View() + " Clearing old package caches...\n")
+		b.WriteString("\n" + m.spinner.View() + " Cleaning package caches...\n")
 	} else if m.cleanupMessage != "" {
 		style := m.theme.successText
 		if m.cleanupErr {
 			style = m.theme.errorText
 		}
-		b.WriteString("\n" + style.Render(truncate(m.cleanupMessage, iw)) + "\n")
-	} else if len(cleanupActs) > 0 {
-		labels := make([]string, 0, len(cleanupActs))
-		for _, a := range cleanupActs {
-			labels = append(labels, a.Label)
+		msg := m.cleanupMessage
+		if m.cleanupErr {
+			pruneActs, wipeActs := provider.SplitCleanupActions(cleanupActs)
+			switch {
+			case len(pruneActs) > 0 && len(wipeActs) > 0:
+				msg += " (press c or C to retry)"
+			case len(pruneActs) > 0:
+				msg += " (press c to retry)"
+			case len(wipeActs) > 0:
+				msg += " (press C to retry)"
+			}
 		}
-		tip := fmt.Sprintf("Tip: Press [c] to clear old package caches (%s)", strings.Join(labels, ", "))
-		b.WriteString("\n" + m.theme.warningText.Render(truncate(tip, iw)) + "\n")
+		b.WriteString("\n" + style.Render(truncate(msg, iw)) + "\n")
+	} else if len(cleanupActs) > 0 {
+		pruneActs, wipeActs := provider.SplitCleanupActions(cleanupActs)
+		b.WriteString("\n" + m.theme.warningText.Render(truncate(formatCleanupTip(pruneActs, wipeActs), iw)) + "\n")
 	}
 
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
@@ -734,6 +761,26 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatCleanupTip(pruneActs, wipeActs []provider.CleanupAction) string {
+	joinIDs := func(acts []provider.CleanupAction) string {
+		out := make([]string, 0, len(acts))
+		for _, a := range acts {
+			out = append(out, a.Label)
+		}
+		return strings.Join(out, ", ")
+	}
+	switch {
+	case len(pruneActs) > 0 && len(wipeActs) > 0:
+		return fmt.Sprintf("Cache tip: [c] prune old (%s) · [C] full wipe (%s; next install re-downloads)", joinIDs(pruneActs), joinIDs(wipeActs))
+	case len(pruneActs) > 0:
+		return fmt.Sprintf("Cache tip: [c] prune old caches (%s)", joinIDs(pruneActs))
+	case len(wipeActs) > 0:
+		return fmt.Sprintf("Cache tip: [C] wipe full caches (%s; next install re-downloads)", joinIDs(wipeActs))
+	default:
+		return ""
+	}
 }
 
 func capOutputLines(s string, maxLines, maxWidth int) string {
