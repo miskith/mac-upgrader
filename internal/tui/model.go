@@ -1,0 +1,767 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/miskith/mac-upgrader/internal/core"
+	"github.com/miskith/mac-upgrader/internal/detect"
+	"github.com/miskith/mac-upgrader/internal/history"
+	"github.com/miskith/mac-upgrader/internal/notes"
+	"github.com/miskith/mac-upgrader/internal/provider"
+)
+
+// Screen enumerates the interactive workflow stages.
+type Screen int
+
+const (
+	ScreenDetecting Screen = iota
+	ScreenSelectProviders
+	ScreenChecking
+	ScreenSelectUpdates
+	ScreenUpgrading
+	ScreenSummary
+)
+
+// Options configures the TUI session.
+type Options struct {
+	Providers    []core.Provider
+	Runner       detect.Runner
+	NotesFetcher *notes.Fetcher
+	HistoryStore *history.Store
+	CheckOpts    core.CheckOptions
+	Pinned       []string
+	DryRun       bool
+	FetchNotes   bool
+	Concurrency  int
+	Version      string
+}
+
+type providerItem struct {
+	status   core.ProviderStatus
+	selected bool
+}
+
+type checkState struct {
+	provider core.Provider
+	done     bool
+	result   core.CheckResult
+}
+
+type updateItem struct {
+	update   core.Update
+	selected bool
+}
+
+// Messages flowing through Bubble Tea's Update loop.
+type detectedMsg struct {
+	statuses []core.ProviderStatus
+}
+
+type checkEventMsg struct {
+	result core.CheckResult
+	closed bool
+}
+
+type notesLoadedMsg struct {
+	key   string
+	notes *core.ReleaseNotes
+}
+
+type upgradeEvent struct {
+	kind   string // "start", "log", "done", "all_done"
+	index  int
+	line   string
+	result core.UpgradeResult
+}
+
+type upgradeEventMsg struct {
+	ev     upgradeEvent
+	closed bool
+}
+
+type cleanupDoneMsg struct {
+	output string
+	err    error
+}
+
+// Model is the root Bubble Tea model for mac-upgrader.
+type Model struct {
+	opts   Options
+	theme  theme
+	screen Screen
+	width  int
+	height int
+
+	spinner spinner.Model
+
+	// Detection & provider selection
+	availableProviders   []providerItem
+	unavailableProviders []core.ProviderStatus
+	providerCursor       int
+	providerFilterMode   bool
+	providerFilter       string
+
+	// Checking phase
+	checkStates []checkState
+	checkChan   <-chan core.CheckResult
+	checkedCnt  int
+
+	// Update selection & breaking-change inspector
+	updates          []updateItem
+	checkErrors      []core.CheckResult
+	updateCursor     int
+	updateFilterMode bool
+	updateFilter     string
+	showInspector    bool
+	loadingNotes     map[string]bool
+
+	// Upgrading phase
+	upgradeQueue  []core.Update
+	upgradeIndex  int
+	upgradeLogs   []string
+	upgradeChan   <-chan upgradeEvent
+	results       []core.UpgradeResult
+	upgradeStart  time.Time
+	totalDuration time.Duration
+
+	// Summary phase
+	summaryCursor  int
+	showSummaryErr bool
+	cleanupRunning bool
+	cleanupMessage string
+	statusBanner   string
+}
+
+// NewModel builds the initial TUI model.
+func NewModel(opts Options) Model {
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 6
+	}
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"})
+
+	return Model{
+		opts:         opts,
+		theme:        defaultTheme(),
+		screen:       ScreenDetecting,
+		width:        100,
+		height:       32,
+		spinner:      sp,
+		loadingNotes: make(map[string]bool),
+	}
+}
+
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(m.spinner.Tick, m.detectProvidersCmd())
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+
+	case detectedMsg:
+		m.populateDetected(msg.statuses)
+		m.screen = ScreenSelectProviders
+		return m, nil
+
+	case checkEventMsg:
+		if msg.closed {
+			m.finishChecking()
+			return m, m.prefetchMajorNotesCmd()
+		}
+		for i := range m.checkStates {
+			if m.checkStates[i].provider.ID() == msg.result.ProviderID {
+				m.checkStates[i].done = true
+				m.checkStates[i].result = msg.result
+				m.checkedCnt++
+				break
+			}
+		}
+		return m, waitForCheckEvent(m.checkChan)
+
+	case notesLoadedMsg:
+		delete(m.loadingNotes, msg.key)
+		for i := range m.updates {
+			if m.updates[i].update.Key() == msg.key {
+				m.updates[i].update.Notes = msg.notes
+				break
+			}
+		}
+		return m, nil
+
+	case upgradeEventMsg:
+		if msg.closed || msg.ev.kind == "all_done" {
+			m.totalDuration = time.Since(m.upgradeStart)
+			m.screen = ScreenSummary
+			m.summaryCursor = 0
+			return m, nil
+		}
+		switch msg.ev.kind {
+		case "start":
+			m.upgradeIndex = msg.ev.index
+			m.upgradeLogs = nil
+		case "log":
+			m.upgradeLogs = append(m.upgradeLogs, msg.ev.line)
+			if len(m.upgradeLogs) > 12 {
+				m.upgradeLogs = m.upgradeLogs[len(m.upgradeLogs)-12:]
+			}
+		case "done":
+			m.results = append(m.results, msg.ev.result)
+		}
+		return m, waitForUpgradeEvent(m.upgradeChan)
+
+	case cleanupDoneMsg:
+		m.cleanupRunning = false
+		if msg.err != nil {
+			m.cleanupMessage = "brew cleanup failed: " + msg.err.Error()
+		} else {
+			m.cleanupMessage = "brew cleanup completed successfully"
+		}
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	return m, nil
+}
+
+func (m *Model) populateDetected(statuses []core.ProviderStatus) {
+	m.availableProviders = nil
+	m.unavailableProviders = nil
+	m.providerCursor = 0
+	for _, st := range statuses {
+		if st.Detection.Available {
+			// Skip pre-selecting tools that are pure no-ops when Homebrew-managed
+			// (e.g. flutter via brew-cask), while still showing them in the list.
+			preselect := true
+			if st.Provider.ID() == "flutter" && st.Detection.BrewManaged {
+				preselect = false
+			}
+			m.availableProviders = append(m.availableProviders, providerItem{
+				status:   st,
+				selected: preselect,
+			})
+		} else {
+			m.unavailableProviders = append(m.unavailableProviders, st)
+		}
+	}
+}
+
+func (m *Model) finishChecking() {
+	m.updates = nil
+	m.checkErrors = nil
+	m.updateCursor = 0
+	m.updateFilter = ""
+	m.updateFilterMode = false
+	m.showInspector = false
+
+	for _, cs := range m.checkStates {
+		if cs.result.Error != "" {
+			m.checkErrors = append(m.checkErrors, cs.result)
+			continue
+		}
+		filtered := provider.FilterPinnedUpdates(cs.result.Updates, m.opts.Pinned)
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].Bump != filtered[j].Bump {
+				return bumpPriority(filtered[i].Bump) > bumpPriority(filtered[j].Bump)
+			}
+			return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
+		})
+		for _, u := range filtered {
+			m.updates = append(m.updates, updateItem{
+				update:   u,
+				selected: true,
+			})
+		}
+	}
+	m.screen = ScreenSelectUpdates
+}
+
+func bumpPriority(b core.BumpType) int {
+	switch b {
+	case core.BumpMajor:
+		return 3
+	case core.BumpMinor:
+		return 2
+	case core.BumpPatch:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if key == "ctrl+c" {
+		return m, tea.Quit
+	}
+
+	switch m.screen {
+	case ScreenDetecting, ScreenChecking:
+		if key == "q" {
+			return m, tea.Quit
+		}
+
+	case ScreenSelectProviders:
+		return m.handleProviderSelectKey(msg)
+
+	case ScreenSelectUpdates:
+		return m.handleUpdateSelectKey(msg)
+
+	case ScreenUpgrading:
+		// Wait for upgrades to finish cleanly; Ctrl+C exits immediately.
+		return m, nil
+
+	case ScreenSummary:
+		return m.handleSummaryKey(msg)
+	}
+
+	return m, nil
+}
+
+func (m Model) handleProviderSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.providerFilterMode {
+		switch key {
+		case "esc", "enter":
+			m.providerFilterMode = false
+		case "backspace":
+			if len(m.providerFilter) > 0 {
+				m.providerFilter = m.providerFilter[:len(m.providerFilter)-1]
+				m.providerCursor = 0
+			}
+		default:
+			if len(msg.Runes) > 0 {
+				m.providerFilter += string(msg.Runes)
+				m.providerCursor = 0
+			}
+		}
+		return m, nil
+	}
+
+	visible := m.visibleProviderIndices()
+	m.statusBanner = ""
+
+	switch key {
+	case "q":
+		return m, tea.Quit
+	case "/":
+		m.providerFilterMode = true
+	case "esc":
+		m.providerFilter = ""
+		m.providerCursor = 0
+	case "up", "k":
+		if m.providerCursor > 0 {
+			m.providerCursor--
+		}
+	case "down", "j":
+		if m.providerCursor < len(visible)-1 {
+			m.providerCursor++
+		}
+	case " ":
+		if m.providerCursor >= 0 && m.providerCursor < len(visible) {
+			idx := visible[m.providerCursor]
+			m.availableProviders[idx].selected = !m.availableProviders[idx].selected
+		}
+	case "a":
+		allSelected := true
+		for _, idx := range visible {
+			if !m.availableProviders[idx].selected {
+				allSelected = false
+				break
+			}
+		}
+		for _, idx := range visible {
+			m.availableProviders[idx].selected = !allSelected
+		}
+	case "enter":
+		selected := m.selectedProviders()
+		if len(selected) == 0 {
+			m.statusBanner = "Select at least one package manager to check."
+			return m, nil
+		}
+		return m.startChecking(selected)
+	}
+	return m, nil
+}
+
+func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.updateFilterMode {
+		switch key {
+		case "esc", "enter":
+			m.updateFilterMode = false
+		case "backspace":
+			if len(m.updateFilter) > 0 {
+				m.updateFilter = m.updateFilter[:len(m.updateFilter)-1]
+				m.updateCursor = 0
+			}
+		default:
+			if len(msg.Runes) > 0 {
+				m.updateFilter += string(msg.Runes)
+				m.updateCursor = 0
+			}
+		}
+		return m, nil
+	}
+
+	visible := m.visibleUpdateIndices()
+	m.statusBanner = ""
+
+	switch key {
+	case "q":
+		return m, tea.Quit
+	case "b":
+		m.screen = ScreenSelectProviders
+		return m, nil
+	case "/":
+		m.updateFilterMode = true
+	case "esc":
+		if m.updateFilter != "" {
+			m.updateFilter = ""
+			m.updateCursor = 0
+		} else if m.showInspector {
+			m.showInspector = false
+		}
+	case "up", "k":
+		if m.updateCursor > 0 {
+			m.updateCursor--
+			if m.showInspector {
+				return m, m.fetchFocusedNotesCmd()
+			}
+		}
+	case "down", "j":
+		if m.updateCursor < len(visible)-1 {
+			m.updateCursor++
+			if m.showInspector {
+				return m, m.fetchFocusedNotesCmd()
+			}
+		}
+	case " ":
+		if m.updateCursor >= 0 && m.updateCursor < len(visible) {
+			idx := visible[m.updateCursor]
+			m.updates[idx].selected = !m.updates[idx].selected
+		}
+	case "a":
+		allSelected := true
+		for _, idx := range visible {
+			if !m.updates[idx].selected {
+				allSelected = false
+				break
+			}
+		}
+		for _, idx := range visible {
+			m.updates[idx].selected = !allSelected
+		}
+	case "m":
+		// Select all non-major (safe) updates and deselect major bumps.
+		for _, idx := range visible {
+			m.updates[idx].selected = m.updates[idx].update.Bump != core.BumpMajor
+		}
+		m.statusBanner = "Selected non-major updates only (skipped MAJOR bumps)."
+	case "i", "tab":
+		if len(visible) > 0 {
+			m.showInspector = !m.showInspector
+			if m.showInspector {
+				return m, m.fetchFocusedNotesCmd()
+			}
+		}
+	case "enter":
+		selected := m.selectedUpdates()
+		if len(selected) == 0 {
+			if len(m.updates) == 0 {
+				return m, tea.Quit
+			}
+			m.statusBanner = "Select at least one package to upgrade (Space to toggle)."
+			return m, nil
+		}
+		return m.startUpgrading(selected)
+	}
+	return m, nil
+}
+
+func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q", "enter":
+		return m, tea.Quit
+	case "r":
+		m.screen = ScreenDetecting
+		m.results = nil
+		m.cleanupMessage = ""
+		m.showSummaryErr = false
+		return m, m.detectProvidersCmd()
+	case "up", "k":
+		if m.summaryCursor > 0 {
+			m.summaryCursor--
+		}
+	case "down", "j":
+		if m.summaryCursor < len(m.results)-1 {
+			m.summaryCursor++
+		}
+	case "i":
+		m.showSummaryErr = !m.showSummaryErr
+	case "c":
+		if m.hasBrewSuccess() && !m.opts.DryRun && !m.cleanupRunning && m.cleanupMessage == "" {
+			m.cleanupRunning = true
+			return m, m.runBrewCleanupCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) visibleProviderIndices() []int {
+	q := strings.ToLower(strings.TrimSpace(m.providerFilter))
+	out := make([]int, 0, len(m.availableProviders))
+	for i, item := range m.availableProviders {
+		if q != "" {
+			hay := strings.ToLower(item.status.Provider.Name() + " " + item.status.Provider.ID() + " " + string(item.status.Provider.Category()))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
+func (m Model) visibleUpdateIndices() []int {
+	q := strings.ToLower(strings.TrimSpace(m.updateFilter))
+	out := make([]int, 0, len(m.updates))
+	for i, item := range m.updates {
+		if q != "" {
+			hay := strings.ToLower(item.update.Name + " " + item.update.ProviderID + " " + item.update.ProviderName + " " + string(item.update.Bump))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
+func (m Model) selectedProviders() []core.Provider {
+	var out []core.Provider
+	for _, item := range m.availableProviders {
+		if item.selected {
+			out = append(out, item.status.Provider)
+		}
+	}
+	return out
+}
+
+func (m Model) selectedUpdates() []core.Update {
+	var out []core.Update
+	for _, item := range m.updates {
+		if item.selected {
+			out = append(out, item.update)
+		}
+	}
+	return out
+}
+
+func (m Model) hasBrewSuccess() bool {
+	for _, r := range m.results {
+		if r.Success && (r.Update.ProviderID == "brew-formula" || r.Update.ProviderID == "brew-cask") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) detectProvidersCmd() tea.Cmd {
+	providers := m.opts.Providers
+	concurrency := m.opts.Concurrency
+	return func() tea.Msg {
+		statuses := provider.DetectAll(context.Background(), providers, concurrency)
+		return detectedMsg{statuses: statuses}
+	}
+}
+
+func (m Model) startChecking(selected []core.Provider) (Model, tea.Cmd) {
+	m.screen = ScreenChecking
+	m.checkedCnt = 0
+	m.checkStates = make([]checkState, len(selected))
+	for i, p := range selected {
+		m.checkStates[i] = checkState{provider: p}
+	}
+
+	ch := make(chan core.CheckResult, len(selected))
+	m.checkChan = ch
+	opts := m.opts.CheckOpts
+	concurrency := m.opts.Concurrency
+
+	go func() {
+		provider.CheckAll(context.Background(), selected, opts, concurrency, func(res core.CheckResult) {
+			ch <- res
+		})
+		close(ch)
+	}()
+
+	return m, waitForCheckEvent(ch)
+}
+
+func waitForCheckEvent(ch <-chan core.CheckResult) tea.Cmd {
+	return func() tea.Msg {
+		res, ok := <-ch
+		if !ok {
+			return checkEventMsg{closed: true}
+		}
+		return checkEventMsg{result: res}
+	}
+}
+
+func (m *Model) prefetchMajorNotesCmd() tea.Cmd {
+	if !m.opts.FetchNotes || m.opts.NotesFetcher == nil {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for _, item := range m.updates {
+		if item.update.Bump == core.BumpMajor && item.update.Notes == nil {
+			key := item.update.Key()
+			m.loadingNotes[key] = true
+			upd := item.update
+			fetcher := m.opts.NotesFetcher
+			cmds = append(cmds, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return notesLoadedMsg{key: key, notes: fetcher.Fetch(ctx, upd)}
+			})
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) fetchFocusedNotesCmd() tea.Cmd {
+	if !m.opts.FetchNotes || m.opts.NotesFetcher == nil {
+		return nil
+	}
+	visible := m.visibleUpdateIndices()
+	if m.updateCursor < 0 || m.updateCursor >= len(visible) {
+		return nil
+	}
+	upd := m.updates[visible[m.updateCursor]].update
+	key := upd.Key()
+	if upd.Notes != nil || m.loadingNotes[key] {
+		return nil
+	}
+	m.loadingNotes[key] = true
+	fetcher := m.opts.NotesFetcher
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return notesLoadedMsg{key: key, notes: fetcher.Fetch(ctx, upd)}
+	}
+}
+
+func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
+	m.screen = ScreenUpgrading
+	m.upgradeQueue = selected
+	m.upgradeIndex = 0
+	m.upgradeLogs = nil
+	m.results = nil
+	m.upgradeStart = time.Now()
+
+	providerMap := make(map[string]core.Provider, len(m.opts.Providers))
+	for _, p := range m.opts.Providers {
+		providerMap[p.ID()] = p
+	}
+
+	ch := make(chan upgradeEvent, 64)
+	m.upgradeChan = ch
+	dryRun := m.opts.DryRun
+	histStore := m.opts.HistoryStore
+
+	go func() {
+		for idx, upd := range selected {
+			ch <- upgradeEvent{kind: "start", index: idx}
+			start := time.Now()
+			prov := providerMap[upd.ProviderID]
+			cmdArgs := upd.Command
+			if len(cmdArgs) == 0 && prov != nil {
+				cmdArgs = prov.UpgradeCommand(upd)
+			}
+			cmdStr := strings.Join(cmdArgs, " ")
+
+			var outBuf strings.Builder
+			var runErr error
+			if dryRun {
+				line := "[dry-run] would run: " + cmdStr
+				outBuf.WriteString(line + "\n")
+				ch <- upgradeEvent{kind: "log", index: idx, line: line}
+				time.Sleep(80 * time.Millisecond)
+			} else if prov == nil {
+				runErr = fmt.Errorf("provider %q not found", upd.ProviderID)
+			} else {
+				ch <- upgradeEvent{kind: "log", index: idx, line: "$ " + cmdStr}
+				runErr = prov.Upgrade(context.Background(), upd, func(line string) {
+					outBuf.WriteString(line + "\n")
+					ch <- upgradeEvent{kind: "log", index: idx, line: line}
+				})
+			}
+
+			res := core.UpgradeResult{
+				Update:   upd,
+				Success:  runErr == nil,
+				DryRun:   dryRun,
+				Command:  cmdStr,
+				Output:   strings.TrimSpace(outBuf.String()),
+				Duration: time.Since(start),
+			}
+			if runErr != nil {
+				res.Error = runErr.Error()
+			}
+			if histStore != nil {
+				_ = histStore.Record(res)
+			}
+			ch <- upgradeEvent{kind: "done", index: idx, result: res}
+		}
+		ch <- upgradeEvent{kind: "all_done"}
+		close(ch)
+	}()
+
+	return m, waitForUpgradeEvent(ch)
+}
+
+func waitForUpgradeEvent(ch <-chan upgradeEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return upgradeEventMsg{closed: true}
+		}
+		return upgradeEventMsg{ev: ev}
+	}
+}
+
+func (m Model) runBrewCleanupCmd() tea.Cmd {
+	runner := m.opts.Runner
+	return func() tea.Msg {
+		if runner == nil {
+			return cleanupDoneMsg{err: fmt.Errorf("no command runner available")}
+		}
+		res, err := runner.Run(context.Background(), "brew", "cleanup")
+		return cleanupDoneMsg{output: res.Stdout, err: err}
+	}
+}
