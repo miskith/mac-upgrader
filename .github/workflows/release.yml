@@ -71,3 +71,72 @@ jobs:
             "dist/mac-upgrader-${TAG}-darwin-arm64.tar.gz" \
             "dist/mac-upgrader-${TAG}-darwin-amd64.tar.gz" \
             dist/checksums.txt
+
+      - name: Update Homebrew Formula in repository
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          ARM64_SHA=$(shasum -a 256 "dist/mac-upgrader-${TAG}-darwin-arm64.tar.gz" | awk '{print $1}')
+          AMD64_SHA=$(shasum -a 256 "dist/mac-upgrader-${TAG}-darwin-amd64.tar.gz" | awk '{print $1}')
+
+          cat > dist/mac-upgrader.rb <<EOF
+          class MacUpgrader < Formula
+            desc "Interactive terminal UI for upgrading macOS package managers and toolchains"
+            homepage "https://github.com/miskith/mac-upgrader"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/miskith/mac-upgrader/releases/download/${TAG}/mac-upgrader-${TAG}-darwin-arm64.tar.gz"
+                sha256 "${ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/miskith/mac-upgrader/releases/download/${TAG}/mac-upgrader-${TAG}-darwin-amd64.tar.gz"
+                sha256 "${AMD64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "mac-upgrader"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/mac-upgrader --version")
+            end
+          end
+          EOF
+
+          ruby -c dist/mac-upgrader.rb
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin master
+          git checkout -B master origin/master
+          mkdir -p Formula
+          cp dist/mac-upgrader.rb Formula/mac-upgrader.rb
+          if ! git diff --quiet Formula/mac-upgrader.rb; then
+            git add Formula/mac-upgrader.rb
+            git commit -m "chore(formula): update mac-upgrader formula to ${TAG}"
+            git push origin master
+          fi
+
+      - name: Sync Formula to miskith/homebrew-tap (when HOMEBREW_TAP_TOKEN is configured)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAG: ${{ github.ref_name }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/miskith/homebrew-tap.git" dist/homebrew-tap
+          mkdir -p dist/homebrew-tap/Formula
+          cp Formula/mac-upgrader.rb dist/homebrew-tap/Formula/mac-upgrader.rb
+          cd dist/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Formula/mac-upgrader.rb || [ -n "$(git status --porcelain Formula/mac-upgrader.rb)" ]; then
+            git add Formula/mac-upgrader.rb
+            git commit -m "chore(formula): update mac-upgrader to ${TAG}"
+            git push
+          fi

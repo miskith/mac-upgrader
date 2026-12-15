@@ -43,6 +43,19 @@ Built as a single static Go binary powered by [Bubble Tea](https://github.com/ch
 
 ## Installation
 
+### Via Homebrew (Recommended)
+
+```bash
+brew tap miskith/mac-upgrader https://github.com/miskith/mac-upgrader.git
+brew install mac-upgrader
+```
+
+Once installed via Homebrew, `mac-upgrader` automatically detects itself through `brew-formula` for future upgrades.
+
+### Prebuilt Binary (GitHub Releases)
+
+Download `mac-upgrader-darwin-arm64` (Apple Silicon) or `mac-upgrader-darwin-amd64` (Intel) from the [Releases](https://github.com/miskith/mac-upgrader/releases) page, make it executable (`chmod +x`), and run it. On first launch it will offer to link `mac-upgrader` onto your `PATH`, and future updates can be applied via `mac-upgrader --self-update` or inside the TUI.
+
 ### From Source (Go 1.24+)
 
 ```bash

@@ -2,6 +2,14 @@
 
 All notable changes to `mac-upgrader` will be documented in this file.
 
+## [v1.0.0] - 2026-12-15
+
+First stable **1.0.0** release of `mac-upgrader`!
+
+### Added
+- **Homebrew Tap Formula (`Formula/mac-upgrader.rb`)** — Install directly via `brew tap miskith/mac-upgrader https://github.com/miskith/mac-upgrader.git && brew install mac-upgrader`, with automated SHA256 formula updates on every GitHub release (plus optional sync to a dedicated `miskith/homebrew-tap` repo).
+- **Complete 1.0 Feature Set** — 17 package manager providers + built-in SHA256-verified self-update, parallel update checks with automatic `brew update`, tri-state `[✓]`/`[◐]`/`[ ]` major/minor selection, inline semver badges & GitHub breaking-change inspector, native `sudo` elevation for privileged updates, separate `[c]` prune / `[C]` full cache wipe with per-tier retry, responsive full-viewport TUI, first-run global install, and JSONL upgrade history.
+
 ## [v0.2.0] - 2026-12-15
 
 ### Added
