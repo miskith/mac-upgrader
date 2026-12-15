@@ -1,0 +1,304 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/miskith/mac-upgrader/internal/core"
+	"github.com/miskith/mac-upgrader/internal/detect"
+)
+
+type mockRunner struct {
+	paths    map[string]string
+	symlinks map[string]string
+	outputs  map[string]detect.CmdResult
+	errs     map[string]error
+	files    map[string][]byte
+	env      map[string]string
+}
+
+func newMockRunner() *mockRunner {
+	return &mockRunner{
+		paths:    map[string]string{},
+		symlinks: map[string]string{},
+		outputs:  map[string]detect.CmdResult{},
+		errs:     map[string]error{},
+		files:    map[string][]byte{},
+		env:      map[string]string{},
+	}
+}
+
+func (m *mockRunner) LookPath(file string) (string, error) {
+	if p, ok := m.paths[file]; ok {
+		return p, nil
+	}
+	return "", errors.New("not found")
+}
+
+func (m *mockRunner) Run(_ context.Context, name string, args ...string) (detect.CmdResult, error) {
+	key := name + " " + strings.Join(args, " ")
+	res := m.outputs[key]
+	if err, ok := m.errs[key]; ok {
+		return res, err
+	}
+	return res, nil
+}
+
+func (m *mockRunner) RunStream(_ context.Context, onLine func(string), name string, args ...string) error {
+	if onLine != nil {
+		onLine("ran " + name + " " + strings.Join(args, " "))
+	}
+	return nil
+}
+
+func (m *mockRunner) EvalSymlinks(path string) (string, error) {
+	if s, ok := m.symlinks[path]; ok {
+		return s, nil
+	}
+	return path, nil
+}
+
+func (m *mockRunner) Env(key string) string { return m.env[key] }
+
+func (m *mockRunner) ReadFile(path string) ([]byte, error) {
+	if b, ok := m.files[path]; ok {
+		return b, nil
+	}
+	return nil, errors.New("file not found")
+}
+
+type mockRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f mockRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func mockHTTPClient(responses map[string]string) *http.Client {
+	return &http.Client{
+		Transport: mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body, ok := responses[req.URL.String()]
+			if !ok {
+				return &http.Response{
+					StatusCode: 404,
+					Body:       io.NopCloser(strings.NewReader("not found")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+}
+
+func TestBrewFormulaAndCaskProviders(t *testing.T) {
+	r := newMockRunner()
+	r.paths["brew"] = "/opt/homebrew/bin/brew"
+	r.outputs["brew --version"] = detect.CmdResult{Stdout: "Homebrew 7.0.21\n"}
+	r.outputs["brew outdated --formula --json=v2"] = detect.CmdResult{Stdout: `{
+		"formulae": [
+			{"name": "ripgrep", "installed_versions": ["14.1.0"], "current_version": "15.0.0", "pinned": false},
+			{"name": "postgresql@16", "installed_versions": ["16.1"], "current_version": "16.2", "pinned": true}
+		]
+	}`}
+	r.outputs["brew info --formula --json=v2 ripgrep"] = detect.CmdResult{Stdout: `{
+		"formulae": [
+			{"name": "ripgrep", "homepage": "https://github.com/BurntSushi/ripgrep", "urls": {"stable": {"url": "https://github.com/BurntSushi/ripgrep/archive/15.0.0.tar.gz"}}}
+		]
+	}`}
+	r.outputs["brew outdated --cask --json=v2"] = detect.CmdResult{Stdout: `{
+		"casks": [
+			{"name": "raycast", "installed_versions": ["1.90.0"], "current_version": "1.91.2"}
+		]
+	}`}
+
+	fp := NewBrewFormulaProvider(r)
+	if det := fp.Detect(context.Background()); !det.Available || det.Version != "7.0.21" {
+		t.Fatalf("unexpected brew detect: %+v", det)
+	}
+	updates, err := fp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("CheckUpdates formula error: %v", err)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 unpinned formula update, got %d", len(updates))
+	}
+	if updates[0].Name != "ripgrep" || updates[0].Bump != core.BumpMajor || updates[0].RepoURL == "" {
+		t.Errorf("unexpected formula update: %+v", updates[0])
+	}
+
+	cp := NewBrewCaskProvider(r)
+	caskUpdates, err := cp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("CheckUpdates cask error: %v", err)
+	}
+	if len(caskUpdates) != 1 || caskUpdates[0].Name != "raycast" || caskUpdates[0].Bump != core.BumpMinor {
+		t.Errorf("unexpected cask updates: %+v", caskUpdates)
+	}
+}
+
+func TestUVProviderSkipsSelfWhenBrewManaged(t *testing.T) {
+	r := newMockRunner()
+	r.paths["uv"] = "/opt/homebrew/bin/uv"
+	r.symlinks["/opt/homebrew/bin/uv"] = "/opt/homebrew/Cellar/uv/0.13.15/bin/uv"
+	r.outputs["uv --version"] = detect.CmdResult{Stdout: "uv 0.13.15 (Homebrew 2026-12-12)\n"}
+	r.outputs["uv tool list"] = detect.CmdResult{Stdout: "ruff v0.10.0\n- ruff\nhttpie v3.2.2\n- http\n"}
+
+	client := mockHTTPClient(map[string]string{
+		"https://pypi.org/pypi/uv/json":     `{"info":{"version":"0.14.0"}}`,
+		"https://pypi.org/pypi/ruff/json":   `{"info":{"version":"0.11.0","project_urls":{"Repository":"https://github.com/astral-sh/ruff"}}}`,
+		"https://pypi.org/pypi/httpie/json": `{"info":{"version":"3.2.2"}}`,
+	})
+
+	p := NewUVProvider(r, client)
+	det := p.Detect(context.Background())
+	if !det.Available || !det.BrewManaged {
+		t.Fatalf("expected brew-managed uv, got %+v", det)
+	}
+	updates, err := p.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("uv CheckUpdates error: %v", err)
+	}
+	if len(updates) != 1 || updates[0].Name != "ruff" || updates[0].LatestVersion != "0.11.0" {
+		t.Fatalf("expected only ruff tool update (no uv self), got %+v", updates)
+	}
+}
+
+func TestNPMAndComposerProviders(t *testing.T) {
+	r := newMockRunner()
+	r.paths["npm"] = "/Users/miski/.nvm/versions/node/v26.14.0/bin/npm"
+	r.outputs["npm --version"] = detect.CmdResult{Stdout: "12.2.3\n"}
+	r.outputs["npm outdated -g --json"] = detect.CmdResult{
+		Stdout:   `{"typescript":{"current":"5.7.2","wanted":"5.7.3","latest":"6.0.0"}}`,
+		ExitCode: 1,
+	}
+	r.errs["npm outdated -g --json"] = errors.New("exit status 1")
+
+	np := NewNPMProvider(r)
+	updates, err := np.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("npm CheckUpdates error: %v", err)
+	}
+	if len(updates) != 1 || updates[0].Name != "typescript" || updates[0].Bump != core.BumpMajor {
+		t.Fatalf("unexpected npm updates: %+v", updates)
+	}
+
+	r.paths["composer"] = "/opt/homebrew/bin/composer"
+	r.outputs["composer --version"] = detect.CmdResult{Stdout: "Composer version 2.11.4 2026-12-09\n"}
+	r.outputs["composer global outdated --direct --format=json"] = detect.CmdResult{
+		Stdout: "Changed current directory to /Users/miski/.composer\n{\"installed\":[{\"name\":\"laravel/installer\",\"version\":\"v5.8.0\",\"latest\":\"v5.11.0\",\"source\":\"https://github.com/laravel/installer\"}]}",
+	}
+	comp := NewComposerProvider(r)
+	compUpdates, err := comp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("composer CheckUpdates error: %v", err)
+	}
+	if len(compUpdates) != 1 || compUpdates[0].Name != "laravel/installer" || compUpdates[0].Bump != core.BumpMinor {
+		t.Fatalf("unexpected composer updates: %+v", compUpdates)
+	}
+}
+
+func TestFlutterAndDartProviders(t *testing.T) {
+	r := newMockRunner()
+	r.paths["flutter"] = "/Users/miski/fvm/flutter/bin/flutter"
+	r.files["/Users/miski/fvm/flutter/bin/cache/flutter.version.json"] = []byte(`{"frameworkVersion":"3.27.0","channel":"stable"}`)
+
+	client := mockHTTPClient(map[string]string{
+		"https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json": `{
+			"current_release": {"stable": "abc123"},
+			"releases": [{"hash": "abc123", "channel": "stable", "version": "3.29.0"}]
+		}`,
+		"https://pub.dev/api/packages/melos": `{
+			"latest": {"version": "6.3.2", "pubspec": {"repository": "https://github.com/invertase/melos"}}
+		}`,
+	})
+
+	fp := NewFlutterProvider(r, client)
+	fUpdates, err := fp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("flutter CheckUpdates error: %v", err)
+	}
+	if len(fUpdates) != 1 || fUpdates[0].LatestVersion != "3.29.0" || fUpdates[0].Bump != core.BumpMinor {
+		t.Fatalf("unexpected flutter updates: %+v", fUpdates)
+	}
+
+	r.paths["dart"] = "/Users/miski/fvm/flutter/bin/dart"
+	r.outputs["dart pub global list"] = detect.CmdResult{Stdout: "melos 6.1.0\n"}
+	dp := NewDartProvider(r, client)
+	dUpdates, err := dp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil {
+		t.Fatalf("dart CheckUpdates error: %v", err)
+	}
+	if len(dUpdates) != 1 || dUpdates[0].Name != "melos" || dUpdates[0].LatestVersion != "6.3.2" {
+		t.Fatalf("unexpected dart updates: %+v", dUpdates)
+	}
+}
+
+func TestGemCargoMasMacOSMiseProviders(t *testing.T) {
+	r := newMockRunner()
+
+	// gem
+	r.paths["gem"] = "/usr/bin/gem"
+	r.outputs["gem outdated"] = detect.CmdResult{Stdout: "bundler (2.5.10 < 2.6.2)\n"}
+	gemUpdates, err := NewGemProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(gemUpdates) != 1 || gemUpdates[0].Name != "bundler" {
+		t.Fatalf("unexpected gem updates: %+v err=%v", gemUpdates, err)
+	}
+
+	// cargo / rustup
+	r.paths["rustup"] = "/Users/miski/.cargo/bin/rustup"
+	r.paths["cargo-install-update"] = "/Users/miski/.cargo/bin/cargo-install-update"
+	r.outputs["rustup check"] = detect.CmdResult{Stdout: "stable-aarch64-apple-darwin - Update available : 1.84.0 (abc) -> 1.85.0 (def)\n"}
+	r.outputs["cargo install-update -l"] = detect.CmdResult{Stdout: "Package Installed Latest Needs update\nbat v0.24.0 v0.25.0 Yes\nfd-find v10.2.0 v10.2.0 No\n"}
+	cargoUpdates, err := NewCargoProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(cargoUpdates) != 2 {
+		t.Fatalf("expected 2 cargo/rustup updates, got %+v err=%v", cargoUpdates, err)
+	}
+
+	// mas
+	r.paths["mas"] = "/opt/homebrew/bin/mas"
+	r.outputs["mas outdated"] = detect.CmdResult{Stdout: "497799835 Xcode (16.1 -> 16.2)\n"}
+	masUpdates, err := NewMasProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(masUpdates) != 1 || masUpdates[0].TargetID != "497799835" {
+		t.Fatalf("unexpected mas updates: %+v err=%v", masUpdates, err)
+	}
+
+	// macos softwareupdate
+	r.paths["softwareupdate"] = "/usr/sbin/softwareupdate"
+	r.outputs["softwareupdate -l"] = detect.CmdResult{Stdout: "Software Update Tool\n* Label: Command Line Tools for Xcode-16.2\n\tTitle: Command Line Tools for Xcode, Version: 16.2, Size: 750000KiB\n"}
+	macUpdates, err := NewMacOSProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(macUpdates) != 1 || macUpdates[0].TargetID != "Command Line Tools for Xcode-16.2" {
+		t.Fatalf("unexpected macos updates: %+v err=%v", macUpdates, err)
+	}
+
+	// mise
+	r.paths["mise"] = "/opt/homebrew/bin/mise"
+	r.outputs["mise outdated --json"] = detect.CmdResult{Stdout: `{"node":{"name":"node","current":"22.1.0","latest":"22.2.0"}}`}
+	miseUpdates, err := NewMiseProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(miseUpdates) != 1 || miseUpdates[0].Name != "node" {
+		t.Fatalf("unexpected mise updates: %+v err=%v", miseUpdates, err)
+	}
+}
+
+func TestFilterProvidersAndPins(t *testing.T) {
+	r := newMockRunner()
+	all := DefaultProviders(r, mockHTTPClient(nil))
+	filtered := FilterProviders(all, []string{"brew-formula", "uv", "npm"}, []string{"npm"})
+	if len(filtered) != 2 {
+		t.Fatalf("expected 2 filtered providers, got %d", len(filtered))
+	}
+
+	updates := []core.Update{
+		{ProviderID: "brew-formula", Name: "go"},
+		{ProviderID: "npm", Name: "npm"},
+		{ProviderID: "uv", Name: "ruff"},
+	}
+	unpinned := FilterPinnedUpdates(updates, []string{"npm:npm", "go"})
+	if len(unpinned) != 1 || unpinned[0].Name != "ruff" {
+		t.Fatalf("expected only ruff after pin filtering, got %+v", unpinned)
+	}
+}
