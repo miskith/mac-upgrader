@@ -485,3 +485,37 @@ func TestCleanupActionsDeduplicatesAndSkipsFailedOrDryRun(t *testing.T) {
 		t.Fatalf("unexpected split prune=%+v wipe=%+v", prune, wipe)
 	}
 }
+
+func TestSelfProviderDetectAndCheckUpdates(t *testing.T) {
+	r := newMockRunner()
+	client := mockHTTPClient(map[string]string{
+		"https://api.github.com/repos/miskith/mac-upgrader/releases/latest": `{
+			"tag_name": "v0.2.0",
+			"html_url": "https://github.com/miskith/mac-upgrader/releases/tag/v0.2.0",
+			"assets": [
+				{"name": "mac-upgrader-darwin-arm64", "browser_download_url": "https://downloads.example/mac-upgrader-darwin-arm64"},
+				{"name": "mac-upgrader-darwin-amd64", "browser_download_url": "https://downloads.example/mac-upgrader-darwin-amd64"},
+				{"name": "checksums.txt", "browser_download_url": "https://downloads.example/checksums.txt"}
+			]
+		}`,
+	})
+
+	// Dev build must be hidden.
+	if det := NewSelfProvider(r, client, "dev", "/Users/miski/bin/mac-upgrader").Detect(context.Background()); det.Available {
+		t.Fatalf("expected dev build to hide SelfProvider")
+	}
+
+	// Versioned standalone binary detects and reports v0.2.0 update.
+	sp := NewSelfProvider(r, client, "v0.1.0", "/Users/miski/bin/mac-upgrader")
+	if det := sp.Detect(context.Background()); !det.Available || det.Version != "0.1.0" {
+		t.Fatalf("expected SelfProvider available for v0.1.0, got %+v", det)
+	}
+	updates, err := sp.CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(updates) != 1 || updates[0].LatestVersion != "0.2.0" {
+		t.Fatalf("unexpected SelfProvider updates: %+v err=%v", updates, err)
+	}
+	cmd := sp.UpgradeCommand(updates[0])
+	if len(cmd) != 2 || cmd[0] != "/Users/miski/bin/mac-upgrader" || cmd[1] != "--self-update" {
+		t.Fatalf("unexpected SelfProvider UpgradeCommand: %v", cmd)
+	}
+}

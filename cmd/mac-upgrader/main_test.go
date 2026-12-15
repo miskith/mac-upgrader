@@ -30,7 +30,7 @@ func TestNeedsGitHubAPI(t *testing.T) {
 	if !needsGitHubAPI([]string{"gh"}, nil) {
 		t.Fatalf("expected true when gh is requested")
 	}
-	if needsGitHubAPI(nil, []string{"bun", "gh"}) {
-		t.Fatalf("expected false when both bun and gh are excluded")
+	if needsGitHubAPI(nil, []string{"bun", "gh", "mac-upgrader"}) {
+		t.Fatalf("expected false when bun, gh, and mac-upgrader are all excluded")
 	}
 }

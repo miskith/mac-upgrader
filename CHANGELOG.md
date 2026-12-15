@@ -2,6 +2,13 @@
 
 All notable changes to `mac-upgrader` will be documented in this file.
 
+## [v0.2.0] - 2026-12-15
+
+### Added
+- **Built-in SHA256-verified self-update (`--self-update`)** — Checks GitHub Releases for newer `mac-upgrader` versions, enforces HTTPS on download & redirect hops, verifies the downloaded binary's SHA256 against `checksums.txt`, and atomically replaces the resolved executable on disk (preserving symlinks and permissions).
+- **In-TUI `mac-upgrader (self)` provider** — Automatically appears in the interactive TUI for versioned standalone binaries so `mac-upgrader` can upgrade itself alongside your other tools, while staying out of Homebrew's way when Homebrew-managed and skipping dev/dirty/`go run` builds.
+- Added [TODO.md](TODO.md) tracking the upcoming Homebrew Tap (`miskith/homebrew-tap`) and future enhancements.
+
 ## [v0.1.0] - 2026-12-15
 
 Initial public release of **mac-upgrader** — an interactive, single-binary Go + Bubble Tea terminal UI for keeping macOS package managers and toolchains up to date.

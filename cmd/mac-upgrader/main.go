@@ -21,11 +21,12 @@ import (
 	"github.com/miskith/mac-upgrader/internal/notes"
 	"github.com/miskith/mac-upgrader/internal/provider"
 	"github.com/miskith/mac-upgrader/internal/selfinstall"
+	"github.com/miskith/mac-upgrader/internal/selfupdate"
 	"github.com/miskith/mac-upgrader/internal/tui"
 )
 
 var (
-	version = "0.1.0"
+	version = "dev"
 	commit  = "dev"
 	date    = "unknown"
 )
@@ -45,6 +46,7 @@ func main() {
 		listManagers    bool
 		installGlobal   bool
 		uninstallGlobal bool
+		selfUpdateFlag  bool
 		showVersion     bool
 		concurrencyFlag int
 	)
@@ -62,6 +64,7 @@ func main() {
 	flag.BoolVar(&listManagers, "list-managers", false, "List all supported package managers and detection status")
 	flag.BoolVar(&installGlobal, "install-global", false, "Install global `mac-upgrader` command (symlink on PATH or shell alias) and exit")
 	flag.BoolVar(&uninstallGlobal, "uninstall-global", false, "Remove previously installed global command/alias and exit")
+	flag.BoolVar(&selfUpdateFlag, "self-update", false, "Check GitHub Releases and update the mac-upgrader binary in place")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.IntVar(&concurrencyFlag, "concurrency", 0, "Maximum concurrent update checks (default from config or 6)")
 	flag.Parse()
@@ -89,6 +92,14 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(msg)
+		return
+	}
+
+	if selfUpdateFlag {
+		if err := runSelfUpdate(dryRun); err != nil {
+			fmt.Fprintf(os.Stderr, "self-update failed: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -132,6 +143,9 @@ func main() {
 
 	httpClient := provider.NewHTTPClient(githubToken)
 	allProviders := provider.DefaultProviders(runner, httpClient)
+	if execPath, epErr := os.Executable(); epErr == nil && execPath != "" {
+		allProviders = append([]core.Provider{provider.NewSelfProvider(runner, httpClient, version, execPath)}, allProviders...)
+	}
 	providers := provider.FilterProviders(allProviders, only, exclude)
 
 	if listManagers {
@@ -152,6 +166,11 @@ func main() {
 
 	installStatus := selfinstall.Check()
 
+	displayVersion := version
+	if displayVersion != "" && displayVersion != "dev" && !strings.HasPrefix(displayVersion, "v") {
+		displayVersion = "v" + displayVersion
+	}
+
 	model := tui.NewModel(tui.Options{
 		Providers:     providers,
 		Runner:        runner,
@@ -163,7 +182,7 @@ func main() {
 		DryRun:        dryRun,
 		FetchNotes:    cfg.FetchNotes,
 		Concurrency:   cfg.Concurrency,
-		Version:       "v" + strings.TrimPrefix(version, "v"),
+		Version:       displayVersion,
 	})
 
 	prog := tea.NewProgram(model, tea.WithAltScreen())
@@ -189,7 +208,7 @@ func needsGitHubAPI(only, exclude []string) bool {
 	if len(only) > 0 {
 		for _, id := range only {
 			switch strings.ToLower(id) {
-			case "bun", "gh":
+			case "bun", "gh", "mac-upgrader":
 				return true
 			}
 		}
@@ -199,7 +218,45 @@ func needsGitHubAPI(only, exclude []string) bool {
 	for _, id := range exclude {
 		excluded[strings.ToLower(id)] = true
 	}
-	return !excluded["bun"] || !excluded["gh"]
+	return !excluded["bun"] || !excluded["gh"] || !excluded["mac-upgrader"]
+}
+
+func runSelfUpdate(dryRun bool) error {
+	runner := detect.NewOSRunner()
+	execPath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	githubToken := resolveGitHubToken(runner)
+	client := provider.NewHTTPClient(githubToken)
+	client.Timeout = 2 * time.Minute
+
+	updater := selfupdate.NewUpdater(client, runner)
+	if ok, reason := updater.CanSelfUpdate(execPath, version); !ok {
+		return fmt.Errorf("%s", reason)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	info, err := updater.Check(ctx, version)
+	if err != nil {
+		return err
+	}
+	if !info.HasUpdate {
+		fmt.Printf("mac-upgrader v%s is already up to date.\n", info.CurrentVersion)
+		return nil
+	}
+	if err := selfupdate.ValidateRelease(info); err != nil {
+		return err
+	}
+	if dryRun {
+		fmt.Printf("[dry-run] would update mac-upgrader v%s → v%s from %s\n", info.CurrentVersion, info.LatestVersion, info.AssetURL)
+		return nil
+	}
+	return updater.Apply(ctx, info, execPath, func(format string, args ...any) {
+		fmt.Printf(format+"\n", args...)
+	})
 }
 
 func runListManagers(providers []core.Provider, concurrency int, jsonOut bool) {
