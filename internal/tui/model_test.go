@@ -265,3 +265,48 @@ func TestTriStateMajorMinorSelection(t *testing.T) {
 		t.Fatalf("expected selectFull after second Space, got %v", m.updates[1].mode)
 	}
 }
+
+func TestNeedsSudoUnselectedByDefaultAndMinorInspectorNotes(t *testing.T) {
+	sudoProv := &fakeProvider{id: "macos", name: "macOS Software Update"}
+	normalProv := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+
+	m := NewModel(Options{Providers: []core.Provider{normalProv, sudoProv}})
+	m.populateDetected([]core.ProviderStatus{
+		{Provider: normalProv, Detection: core.Detection{Available: true, Version: "7.0"}},
+		{Provider: sudoProv, Detection: core.Detection{Available: true, Version: "15.0", NeedsSudo: true}},
+	})
+	if len(m.availableProviders) != 2 || !m.availableProviders[0].selected || m.availableProviders[1].selected {
+		t.Fatalf("expected normal provider selected and NeedsSudo provider unselected by default, got %+v", m.availableProviders)
+	}
+
+	// Verify sudoUpgradeDoneMsg records result and transitions to summary when queue finishes.
+	m.screen = ScreenUpgrading
+	m.upgradeQueue = []core.Update{{ProviderID: "macos", Name: "CLT", CurrentVersion: "installed", LatestVersion: "16.2", NeedsSudo: true}}
+	m.upgradeIndex = 0
+	next, _ := m.Update(sudoUpgradeDoneMsg{index: 0, cmdStr: "sudo softwareupdate -i CLT"})
+	m = next.(Model)
+	if m.screen != ScreenSummary || len(m.results) != 1 || !m.results[0].Success {
+		t.Fatalf("expected sudoUpgradeDoneMsg to record success and reach ScreenSummary, got screen=%v results=%+v", m.screen, m.results)
+	}
+
+	// Verify selectMinor effectiveUpdate does not leak major breaking notes into inspector.
+	item := updateItem{
+		update: core.Update{
+			ProviderID:     "npm",
+			Name:           "typescript",
+			CurrentVersion: "5.7.0",
+			LatestVersion:  "6.0.0",
+			SafeVersion:    "5.9.3",
+			Bump:           core.BumpMajor,
+			Command:        []string{"npm", "install", "-g", "typescript@latest"},
+			SafeCommand:    []string{"npm", "install", "-g", "typescript@5.9.3"},
+			Notes:          &core.ReleaseNotes{Source: "GitHub Release v6.0.0", HasBreaking: true, Breaking: []string{"Removed old API"}},
+		},
+		safeNotes: &core.ReleaseNotes{Source: "GitHub Release v5.9.3", Summary: []string{"Bug fixes"}},
+		mode:      selectMinor,
+	}
+	eff := item.effectiveUpdate()
+	if eff.Notes == nil || eff.Notes.HasBreaking || eff.Notes.Source != "GitHub Release v5.9.3" {
+		t.Fatalf("expected selectMinor effectiveUpdate to use safeNotes, got %+v", eff.Notes)
+	}
+}

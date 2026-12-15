@@ -152,10 +152,6 @@ func (m Model) renderInstallPrompt(iw int) string {
 	card.WriteString("Right now you're running mac-upgrader from:\n")
 	card.WriteString("  " + m.theme.subtle.Render(st.ExecPath) + "\n\n")
 
-	if st.CollisionNote != "" {
-		card.WriteString(m.theme.warningText.Render("Note: "+st.CollisionNote) + "\n\n")
-	}
-
 	if st.Method == selfinstall.MethodSymlink {
 		card.WriteString("Installing creates a symlink on your PATH so you can run `" + st.SuggestedName + "` from anywhere:\n")
 		card.WriteString("  " + m.theme.providerTag.Render(st.TargetPath) + "  →  " + m.theme.subtle.Render(st.ExecPath) + "\n\n")
@@ -469,7 +465,7 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		noteHint := ""
 		if item.mode == selectMinor {
 			noteHint = " " + m.theme.subtle.Render("(major: "+item.update.LatestVersion+")")
-		} else if m.loadingNotes[u.Key()] {
+		} else if m.loadingNotes[notesCacheKey(u)] {
 			noteHint = " " + m.theme.subtle.Render(m.spinner.View()+" notes")
 		} else if u.Notes != nil && u.Notes.HasBreaking {
 			noteHint = " " + m.theme.breakingWarn.Render("⚠ breaking")
@@ -510,10 +506,14 @@ func (m Model) renderInspector(u core.Update, iw int) string {
 
 	body.WriteString(m.theme.sectionHeader.Render(truncate(fmt.Sprintf("Release Notes · %s (%s → %s)", u.Name, u.CurrentVersion, u.LatestVersion), contentW)))
 	body.WriteString("\n")
-	body.WriteString(m.theme.subtle.Render(truncate("Command: "+strings.Join(u.Command, " "), contentW)))
+	cmdPreview := strings.Join(u.Command, " ")
+	if u.NeedsSudo && cmdPreview != "" {
+		cmdPreview = "sudo " + cmdPreview
+	}
+	body.WriteString(m.theme.subtle.Render(truncate("Command: "+cmdPreview, contentW)))
 	body.WriteString("\n")
 
-	if m.loadingNotes[u.Key()] {
+	if m.loadingNotes[notesCacheKey(u)] {
 		body.WriteString("\n" + m.spinner.View() + " Fetching release notes from GitHub / registry...")
 	} else if !m.opts.FetchNotes {
 		body.WriteString("\n" + m.theme.subtle.Render("Release notes fetching is disabled (--no-notes)."))

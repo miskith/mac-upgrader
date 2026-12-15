@@ -123,7 +123,7 @@ func main() {
 
 	// Resolve GitHub token only when release notes or GitHub-backed providers may use it.
 	githubToken := ""
-	if cfg.FetchNotes || needsGitHubAPI(only, exclude) {
+	if !listManagers && (cfg.FetchNotes || needsGitHubAPI(only, exclude)) {
 		githubToken = resolveGitHubToken(runner)
 	}
 
@@ -210,6 +210,7 @@ func runListManagers(providers []core.Provider, concurrency int, jsonOut bool) {
 			Version     string `json:"version,omitempty"`
 			BinaryPath  string `json:"binary_path,omitempty"`
 			BrewManaged bool   `json:"brew_managed,omitempty"`
+			NeedsSudo   bool   `json:"needs_sudo,omitempty"`
 			Note        string `json:"note,omitempty"`
 		}
 		out := make([]row, 0, len(statuses))
@@ -222,6 +223,7 @@ func runListManagers(providers []core.Provider, concurrency int, jsonOut bool) {
 				Version:     s.Detection.Version,
 				BinaryPath:  s.Detection.BinaryPath,
 				BrewManaged: s.Detection.BrewManaged,
+				NeedsSudo:   s.Detection.NeedsSudo,
 				Note:        s.Detection.Note,
 			})
 		}

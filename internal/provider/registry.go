@@ -297,7 +297,9 @@ type pypiResponse struct {
 		HomePage    string            `json:"home_page"`
 		ProjectURLs map[string]string `json:"project_urls"`
 	} `json:"info"`
-	Releases map[string][]any `json:"releases"`
+	Releases map[string][]struct {
+		Yanked bool `json:"yanked"`
+	} `json:"releases"`
 }
 
 var pypiRepoKeyPriority = []string{
@@ -341,11 +343,21 @@ func fetchPyPILatest(ctx context.Context, client *http.Client, pkg, currentVersi
 		repoURL = homepage
 	}
 
-	// When the latest release is a major bump, find the highest stable release in the current major.
+	// When the latest release is a major bump, find the highest non-yanked stable release in the current major.
 	if curV, okCur := semver.Parse(currentVersion); okCur && semver.ClassifyBump(currentVersion, resp.Info.Version) == core.BumpMajor {
 		var bestV semver.Version
 		var bestStr string
-		for relVer := range resp.Releases {
+		for relVer, files := range resp.Releases {
+			hasUsableFile := false
+			for _, f := range files {
+				if !f.Yanked {
+					hasUsableFile = true
+					break
+				}
+			}
+			if !hasUsableFile {
+				continue
+			}
 			rv, ok := semver.Parse(relVer)
 			if !ok || rv.Prerelease != "" || rv.Major != curV.Major {
 				continue

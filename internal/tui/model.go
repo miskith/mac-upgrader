@@ -72,8 +72,9 @@ const (
 )
 
 type updateItem struct {
-	update core.Update
-	mode   selectMode
+	update    core.Update
+	safeNotes *core.ReleaseNotes
+	mode      selectMode
 }
 
 // Messages flowing through Bubble Tea's Update loop.
@@ -87,8 +88,10 @@ type checkEventMsg struct {
 }
 
 type notesLoadedMsg struct {
-	key   string
-	notes *core.ReleaseNotes
+	cacheKey string
+	itemKey  string
+	version  string
+	notes    *core.ReleaseNotes
 }
 
 type upgradeEvent struct {
@@ -255,12 +258,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, waitForCheckEvent(m.checkChan)
 
 	case notesLoadedMsg:
-		delete(m.loadingNotes, msg.key)
+		delete(m.loadingNotes, msg.cacheKey)
 		for i := range m.updates {
-			if m.updates[i].update.Key() == msg.key {
-				m.updates[i].update.Notes = msg.notes
-				break
+			if m.updates[i].update.Key() != msg.itemKey {
+				continue
 			}
+			if msg.version == m.updates[i].update.SafeVersion && m.updates[i].update.HasSafeAlternative() {
+				m.updates[i].safeNotes = msg.notes
+			} else {
+				m.updates[i].update.Notes = msg.notes
+			}
+			break
 		}
 		return m, nil
 
@@ -606,6 +614,9 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.updateCursor >= 0 && m.updateCursor < len(visible) {
 			idx := visible[m.updateCursor]
 			m.updates[idx].cycleMode()
+			if m.showInspector {
+				return m, m.fetchFocusedNotesCmd()
+			}
 		}
 	case "a":
 		allFull := true
@@ -622,6 +633,9 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		for _, idx := range visible {
 			m.updates[idx].mode = nextMode
 		}
+		if m.showInspector {
+			return m, m.fetchFocusedNotesCmd()
+		}
 	case "m":
 		for _, idx := range visible {
 			u := m.updates[idx].update
@@ -635,6 +649,9 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.statusBanner = "Selected minors/patches only ([◐] minor target where available; skipped MAJOR bumps)."
+		if m.showInspector {
+			return m, m.fetchFocusedNotesCmd()
+		}
 	case "i", "tab":
 		if len(visible) > 0 {
 			m.showInspector = !m.showInspector
@@ -763,8 +780,13 @@ func (it updateItem) effectiveUpdate() core.Update {
 		u.LatestVersion = u.SafeVersion
 		u.Command = u.SafeCommand
 		u.Bump = semver.ClassifyBump(u.CurrentVersion, u.SafeVersion)
+		u.Notes = it.safeNotes
 	}
 	return u
+}
+
+func notesCacheKey(u core.Update) string {
+	return u.Key() + "@" + u.LatestVersion
 }
 
 func (m Model) selectedUpdates() []core.Update {
@@ -846,14 +868,14 @@ func (m *Model) prefetchMajorNotesCmd() tea.Cmd {
 			break
 		}
 		if item.update.Bump == core.BumpMajor && item.update.Notes == nil {
-			key := item.update.Key()
-			m.loadingNotes[key] = true
 			upd := item.update
+			ck := notesCacheKey(upd)
+			m.loadingNotes[ck] = true
 			fetcher := m.opts.NotesFetcher
 			cmds = append(cmds, func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				return notesLoadedMsg{key: key, notes: fetcher.Fetch(ctx, upd)}
+				return notesLoadedMsg{cacheKey: ck, itemKey: upd.Key(), version: upd.LatestVersion, notes: fetcher.Fetch(ctx, upd)}
 			})
 		}
 	}
@@ -871,17 +893,17 @@ func (m *Model) fetchFocusedNotesCmd() tea.Cmd {
 	if m.updateCursor < 0 || m.updateCursor >= len(visible) {
 		return nil
 	}
-	upd := m.updates[visible[m.updateCursor]].update
-	key := upd.Key()
-	if m.loadingNotes[key] || (upd.Notes != nil && upd.Notes.Error == "") {
+	upd := m.updates[visible[m.updateCursor]].effectiveUpdate()
+	ck := notesCacheKey(upd)
+	if m.loadingNotes[ck] || (upd.Notes != nil && upd.Notes.Error == "") {
 		return nil
 	}
-	m.loadingNotes[key] = true
+	m.loadingNotes[ck] = true
 	fetcher := m.opts.NotesFetcher
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return notesLoadedMsg{key: key, notes: fetcher.Fetch(ctx, upd)}
+		return notesLoadedMsg{cacheKey: ck, itemKey: upd.Key(), version: upd.LatestVersion, notes: fetcher.Fetch(ctx, upd)}
 	}
 }
 

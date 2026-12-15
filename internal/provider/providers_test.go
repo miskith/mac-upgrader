@@ -374,3 +374,76 @@ func TestPNPMYarnCorepackBunScopedPipxGHAndNPMError(t *testing.T) {
 		t.Fatalf("unexpected gh updates: %+v err=%v", ghUpd, err)
 	}
 }
+
+type countingMockRunner struct {
+	*mockRunner
+	brewUpdateCalls int
+}
+
+func (c *countingMockRunner) Run(ctx context.Context, name string, args ...string) (detect.CmdResult, error) {
+	if name == "brew" && len(args) == 1 && args[0] == "update" {
+		c.brewUpdateCalls++
+		return detect.CmdResult{}, nil
+	}
+	return c.mockRunner.Run(ctx, name, args...)
+}
+
+func TestCheckAllBrewUpdateOnceAndSkipOption(t *testing.T) {
+	base := newMockRunner()
+	base.outputs["brew outdated --formula --json=v2"] = detect.CmdResult{Stdout: `{"formulae":[]}`}
+	base.outputs["brew outdated --cask --json=v2"] = detect.CmdResult{Stdout: `{"casks":[]}`}
+	r := &countingMockRunner{mockRunner: base}
+
+	providers := []core.Provider{NewBrewFormulaProvider(r), NewBrewCaskProvider(r)}
+	CheckAll(context.Background(), providers, core.CheckOptions{}, 2, nil)
+	if r.brewUpdateCalls != 1 {
+		t.Fatalf("expected brew update to run exactly once across formula+cask, got %d", r.brewUpdateCalls)
+	}
+
+	r.brewUpdateCalls = 0
+	CheckAll(context.Background(), providers, core.CheckOptions{SkipBrewUpdate: true}, 2, nil)
+	if r.brewUpdateCalls != 0 {
+		t.Fatalf("expected SkipBrewUpdate=true to skip brew update, got %d", r.brewUpdateCalls)
+	}
+}
+
+func TestPyPISafeVersionSkipsEmptyAndYankedAndHiddenNoOpDetects(t *testing.T) {
+	client := mockHTTPClient(map[string]string{
+		"https://pypi.org/pypi/demo/json": `{
+			"info": {"version": "2.0.0"},
+			"releases": {
+				"1.2.0": [{"yanked": false}],
+				"1.5.0": [{"yanked": false}],
+				"1.6.0": [],
+				"1.7.0": [{"yanked": true}],
+				"2.0.0": [{"yanked": false}]
+			}
+		}`,
+	})
+	latest, safe, _, _, err := fetchPyPILatest(context.Background(), client, "demo", "1.2.0")
+	if err != nil {
+		t.Fatalf("fetchPyPILatest failed: %v", err)
+	}
+	if latest != "2.0.0" || safe != "1.5.0" {
+		t.Fatalf("expected latest=2.0.0 safe=1.5.0 (skipping empty 1.6.0 and yanked 1.7.0), got latest=%q safe=%q", latest, safe)
+	}
+
+	// Hidden no-op detections: Homebrew-managed flutter, Yarn Berry 2+, bare cargo.
+	r := newMockRunner()
+	r.paths["flutter"] = "/opt/homebrew/bin/flutter"
+	r.symlinks["/opt/homebrew/bin/flutter"] = "/opt/homebrew/share/flutter/bin/flutter"
+	if det := NewFlutterProvider(r, client).Detect(context.Background()); det.Available {
+		t.Fatalf("expected Homebrew-managed flutter to be hidden (Available=false)")
+	}
+
+	r.paths["yarn"] = "/usr/local/bin/yarn"
+	r.outputs["yarn --version"] = detect.CmdResult{Stdout: "4.5.0\n"}
+	if det := NewYarnProvider(r).Detect(context.Background()); det.Available {
+		t.Fatalf("expected Yarn Berry 2+ to be hidden (Available=false)")
+	}
+
+	r.paths["cargo"] = "/Users/miski/.cargo/bin/cargo"
+	if det := NewCargoProvider(r).Detect(context.Background()); det.Available {
+		t.Fatalf("expected bare cargo without rustup or cargo-install-update to be hidden (Available=false)")
+	}
+}

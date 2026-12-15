@@ -129,7 +129,7 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 				if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
 					var safeCmd []string
 					if safeVer != "" {
-						safeCmd = []string{"uv", "tool", "install", "--upgrade", name + "==" + safeVer}
+						safeCmd = []string{"uv", "tool", "upgrade", name + "==" + safeVer}
 					}
 					mu.Lock()
 					updates = append(updates, core.Update{
@@ -164,6 +164,9 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 func (p *UVProvider) UpgradeCommand(upd core.Update) []string {
 	if upd.Metadata != nil && upd.Metadata["kind"] == "self" {
 		return []string{"uv", "self", "update"}
+	}
+	if upd.LatestVersion != "" {
+		return []string{"uv", "tool", "upgrade", upd.Name + ">=" + upd.LatestVersion}
 	}
 	return []string{"uv", "tool", "upgrade", upd.Name}
 }

@@ -80,7 +80,7 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			continue
 		}
 		wg.Add(1)
-		go func(name, current string) {
+		go func(venv, name, current string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -104,13 +104,20 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
 				var safeCmd []string
 				if safeVer != "" {
-					safeCmd = []string{"pipx", "install", "--force", name + "==" + safeVer}
+					// Use `pipx runpip` so minor upgrades update in-place without
+					// wiping injected packages or pinning pipx metadata.
+					safeCmd = []string{"pipx", "runpip", venv, "install", "--upgrade", name + "==" + safeVer}
+				}
+				targetID := ""
+				if venv != name {
+					targetID = venv
 				}
 				mu.Lock()
 				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           name,
+					TargetID:       targetID,
 					CurrentVersion: current,
 					LatestVersion:  latest,
 					SafeVersion:    safeVer,
@@ -121,7 +128,7 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 				})
 				mu.Unlock()
 			}
-		}(pkgName, cur)
+		}(venvName, pkgName, cur)
 	}
 	wg.Wait()
 	if len(updates) == 0 && firstErr != nil {
@@ -131,5 +138,9 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 }
 
 func (p *PipxProvider) UpgradeCommand(upd core.Update) []string {
-	return []string{"pipx", "upgrade", upd.Name}
+	target := upd.TargetID
+	if target == "" {
+		target = upd.Name
+	}
+	return []string{"pipx", "upgrade", target}
 }
