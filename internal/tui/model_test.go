@@ -131,9 +131,9 @@ func TestFirstRunInstallPromptFlow(t *testing.T) {
 	installed := false
 
 	st := &selfinstall.Status{
-		SuggestedName: "mac-updater",
+		SuggestedName: "mac-upgrader",
 		Method:        selfinstall.MethodSymlink,
-		TargetPath:    "/Users/demo/.local/bin/mac-updater",
+		TargetPath:    "/Users/demo/.local/bin/mac-upgrader",
 		ExecPath:      "/Users/demo/mac-upgrader/bin/mac-upgrader",
 	}
 
@@ -142,15 +142,15 @@ func TestFirstRunInstallPromptFlow(t *testing.T) {
 		InstallStatus: st,
 		OnInstall: func(s selfinstall.Status) (string, error) {
 			installed = true
-			return "Installed `mac-updater` → " + s.TargetPath, nil
+			return "Installed `mac-upgrader` → " + s.TargetPath, nil
 		},
 	})
 
 	if m.screen != ScreenInstallPrompt {
 		t.Fatalf("expected ScreenInstallPrompt initially, got %v", m.screen)
 	}
-	if !strings.Contains(m.View(), "mac-updater") {
-		t.Fatalf("expected install prompt to mention mac-updater")
+	if !strings.Contains(m.View(), "mac-upgrader") {
+		t.Fatalf("expected install prompt to mention mac-upgrader")
 	}
 
 	// Background detection completes while user is still on prompt.
@@ -171,8 +171,8 @@ func TestFirstRunInstallPromptFlow(t *testing.T) {
 	if m.screen != ScreenSelectProviders {
 		t.Fatalf("expected transition straight to ScreenSelectProviders since detection finished, got %v", m.screen)
 	}
-	if !strings.Contains(m.statusBanner, "mac-updater") {
-		t.Fatalf("expected confirmation banner mentioning mac-updater, got %q", m.statusBanner)
+	if !strings.Contains(m.statusBanner, "mac-upgrader") {
+		t.Fatalf("expected confirmation banner mentioning mac-upgrader, got %q", m.statusBanner)
 	}
 }
 
@@ -205,5 +205,63 @@ func TestCancelActiveContextOnCtrlC(t *testing.T) {
 	}
 	if cmd == nil {
 		t.Fatalf("expected tea.Quit command on Ctrl+C")
+	}
+}
+
+func TestTriStateMajorMinorSelection(t *testing.T) {
+	p := &fakeProvider{
+		id:   "npm",
+		name: "npm (global)",
+		updates: []core.Update{
+			{
+				ProviderID:     "npm",
+				ProviderName:   "npm (global)",
+				Name:           "typescript",
+				CurrentVersion: "5.7.2",
+				LatestVersion:  "6.0.0",
+				SafeVersion:    "5.9.3",
+				Bump:           core.BumpMajor,
+				Command:        []string{"npm", "install", "-g", "typescript@latest"},
+				SafeCommand:    []string{"npm", "install", "-g", "typescript@5.9.3"},
+			},
+			{
+				ProviderID:     "npm",
+				ProviderName:   "npm (global)",
+				Name:           "eslint",
+				CurrentVersion: "9.0.0",
+				LatestVersion:  "10.0.0",
+				Bump:           core.BumpMajor,
+				Command:        []string{"npm", "install", "-g", "eslint@latest"},
+			},
+		},
+	}
+
+	m := NewModel(Options{Providers: []core.Provider{p}})
+	m.checkStates = []checkState{{provider: p, done: true, result: core.CheckResult{ProviderID: p.ID(), ProviderName: p.Name(), Updates: p.updates}}}
+	m.finishChecking()
+
+	// Press 'm': typescript (has safe minor 5.9.3) becomes selectMinor [◐]; eslint (no safe alt) becomes selectNone [ ].
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	m = next.(Model)
+
+	sel := m.selectedUpdates()
+	if len(sel) != 1 || sel[0].Name != "typescript" || sel[0].LatestVersion != "5.9.3" {
+		t.Fatalf("expected typescript@5.9.3 in minor-only mode, got %+v", sel)
+	}
+	if !strings.Contains(m.View(), "[◐]") {
+		t.Fatalf("expected partial checkbox [◐] in view")
+	}
+
+	// Cycle typescript with Space: selectMinor -> selectNone -> selectFull (6.0.0).
+	m.updateCursor = 1 // sorted alphabetically: eslint (0), typescript (1)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	m = next.(Model)
+	if m.updates[1].mode != selectNone {
+		t.Fatalf("expected selectNone after first Space from selectMinor, got %v", m.updates[1].mode)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	m = next.(Model)
+	if m.updates[1].mode != selectFull {
+		t.Fatalf("expected selectFull after second Space, got %v", m.updates[1].mode)
 	}
 }

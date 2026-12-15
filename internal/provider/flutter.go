@@ -33,24 +33,21 @@ func (p *FlutterProvider) Detect(ctx context.Context) core.Detection {
 	if err != nil {
 		return core.Detection{Available: false}
 	}
-	brewManaged := detect.IsBrewManaged(p.runner, path)
+	// When Flutter is installed via Homebrew Cask, brew-cask owns its upgrades;
+	// hide this separate provider so we don't offer a no-op manager.
+	if detect.IsBrewManaged(p.runner, path) {
+		return core.Detection{Available: false}
+	}
 	ver, channel := p.readFlutterVersion(ctx, path)
 	note := ""
 	if channel != "" {
 		note = "channel: " + channel
 	}
-	if brewManaged {
-		if note != "" {
-			note += " · "
-		}
-		note += "managed by Homebrew (upgrade via brew-cask)"
-	}
 	return core.Detection{
-		Available:   true,
-		BinaryPath:  path,
-		Version:     ver,
-		BrewManaged: brewManaged,
-		Note:        note,
+		Available:  true,
+		BinaryPath: path,
+		Version:    ver,
+		Note:       note,
 	}
 }
 

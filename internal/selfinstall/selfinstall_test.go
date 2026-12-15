@@ -68,14 +68,14 @@ func TestCheckAndInstallSymlink(t *testing.T) {
 	}
 }
 
-func TestCollisionFallsBackToMacUpgrader(t *testing.T) {
+func TestCollisionDisablesAutoInstall(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	localBin := filepath.Join(home, ".local", "bin")
 	_ = os.MkdirAll(localBin, 0o755)
 	execPath := filepath.Join(tmp, "mac-upgrader")
 	_ = os.WriteFile(execPath, []byte("x"), 0o755)
-	otherBin := filepath.Join(tmp, "other-updater")
+	otherBin := filepath.Join(tmp, "other-upgrader")
 	_ = os.WriteFile(otherBin, []byte("y"), 0o755)
 
 	cfg := Config{
@@ -94,8 +94,8 @@ func TestCollisionFallsBackToMacUpgrader(t *testing.T) {
 	}
 
 	st := CheckWithConfig(cfg)
-	if st.SuggestedName != FallbackCommandName {
-		t.Fatalf("expected fallback to %s on collision, got %+v", FallbackCommandName, st)
+	if st.SuggestedName != "" || st.ShouldPrompt() {
+		t.Fatalf("expected empty SuggestedName and ShouldPrompt=false on collision, got %+v", st)
 	}
 	if !strings.Contains(st.CollisionNote, otherBin) {
 		t.Fatalf("expected collision note referencing %s, got %q", otherBin, st.CollisionNote)

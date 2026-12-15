@@ -9,9 +9,8 @@ import (
 )
 
 const (
-	PrimaryCommandName  = "mac-updater"
-	FallbackCommandName = "mac-upgrader"
-	aliasMarker         = "# added by mac-upgrader"
+	PrimaryCommandName = "mac-upgrader"
+	aliasMarker        = "# added by mac-upgrader"
 )
 
 // Method describes how the global command will be (or is) installed.
@@ -24,14 +23,14 @@ const (
 
 // Status describes the current global installation state and recommended install plan.
 type Status struct {
-	Installed        bool   // true if already reachable globally as mac-updater or mac-upgrader
+	Installed        bool   // true if already reachable globally as mac-upgrader
 	InstalledCommand string // command name already installed
 	InstalledPath    string // symlink target or rc file path
 	Dismissed        bool   // true if user chose "Don't ask again"
 	IsTempBinary     bool   // true when running via `go run` temporary binary
 
-	SuggestedName string // mac-updater unless colliding, then mac-upgrader
-	CollisionNote string // non-empty if PrimaryCommandName belongs to another program
+	SuggestedName string // mac-upgrader (empty if colliding with another program)
+	CollisionNote string // non-empty if mac-upgrader belongs to another program
 	Method        Method // MethodSymlink or MethodAlias
 	TargetPath    string // symlink path or shell rc file path
 	ExecPath      string // resolved absolute path to current binary
@@ -96,25 +95,20 @@ func CheckWithConfig(cfg Config) Status {
 		}
 	}
 
-	// Check if PrimaryCommandName or FallbackCommandName is already on PATH.
-	primaryConflict := ""
-	for _, cmdName := range []string{PrimaryCommandName, FallbackCommandName} {
-		found, err := cfg.LookPath(cmdName)
-		if err != nil || found == "" {
-			continue
-		}
+	// Check if mac-upgrader is already on PATH.
+	if found, err := cfg.LookPath(PrimaryCommandName); err == nil && found != "" {
 		if sameExecutable(found, cfg.ExecPath) {
 			st.Installed = true
-			st.InstalledCommand = cmdName
+			st.InstalledCommand = PrimaryCommandName
 			st.InstalledPath = found
 			if info, statErr := os.Lstat(found); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
 				st.Method = MethodSymlink
 			}
 			return st
 		}
-		if cmdName == PrimaryCommandName {
-			primaryConflict = found
-		}
+		st.CollisionNote = fmt.Sprintf("%s already exists at %s", PrimaryCommandName, found)
+		st.SuggestedName = ""
+		return st
 	}
 
 	// Check if already registered via shell alias in ~/.zshrc or ~/.bashrc.
@@ -124,17 +118,6 @@ func CheckWithConfig(cfg Config) Status {
 			st.InstalledCommand = cmdName
 			st.InstalledPath = rc
 			st.Method = MethodAlias
-			return st
-		}
-	}
-
-	// Handle potential collision on primary command name.
-	if primaryConflict != "" {
-		st.CollisionNote = fmt.Sprintf("%s already exists at %s; offering %s instead", PrimaryCommandName, primaryConflict, FallbackCommandName)
-		st.SuggestedName = FallbackCommandName
-		if fallbackPath, err := cfg.LookPath(FallbackCommandName); err == nil && fallbackPath != "" && !sameExecutable(fallbackPath, cfg.ExecPath) {
-			st.CollisionNote = fmt.Sprintf("both %s and %s already exist on PATH", PrimaryCommandName, FallbackCommandName)
-			st.SuggestedName = ""
 			return st
 		}
 	}
@@ -390,10 +373,8 @@ func findExistingAlias(rcPath, execPath string) (string, bool) {
 		if !strings.HasPrefix(trimmed, "alias ") {
 			continue
 		}
-		for _, cmd := range []string{PrimaryCommandName, FallbackCommandName} {
-			if strings.HasPrefix(trimmed, "alias "+cmd+"=") && (strings.Contains(trimmed, escaped) || strings.Contains(trimmed, execPath)) {
-				return cmd, true
-			}
+		if strings.HasPrefix(trimmed, "alias "+PrimaryCommandName+"=") && (strings.Contains(trimmed, escaped) || strings.Contains(trimmed, execPath)) {
+			return PrimaryCommandName, true
 		}
 	}
 	return "", false

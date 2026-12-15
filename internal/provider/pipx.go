@@ -85,7 +85,7 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, name)
+			latest, safeVer, homepage, repo, err := fetchPyPILatest(ctx, p.client, name, current)
 			if err != nil {
 				if !isNotFoundErr(err) {
 					mu.Lock()
@@ -102,6 +102,10 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			curV, ok1 := semver.Parse(current)
 			latV, ok2 := semver.Parse(latest)
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
+				var safeCmd []string
+				if safeVer != "" {
+					safeCmd = []string{"pipx", "install", "--force", name + "==" + safeVer}
+				}
 				mu.Lock()
 				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
@@ -109,6 +113,8 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 					Name:           name,
 					CurrentVersion: current,
 					LatestVersion:  latest,
+					SafeVersion:    safeVer,
+					SafeCommand:    safeCmd,
 					Bump:           semver.ClassifyBump(current, latest),
 					Homepage:       homepage,
 					RepoURL:        repo,

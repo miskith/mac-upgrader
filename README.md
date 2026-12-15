@@ -15,7 +15,7 @@ Built as a single static Go binary powered by [Bubble Tea](https://github.com/ch
 - **Semver Badges & Breaking-Change Notes** — Flags `MAJOR`, `minor`, and `patch` bumps inline, automatically prefetches release notes & breaking-change excerpts for major version jumps, and lets you press `i` on any package to inspect its release notes on demand.
 - **Smart Conflict Prevention** — Detects tools installed via Homebrew (such as `uv`, `flutter`, or `composer`) so you never accidentally fight Homebrew's Cellar with duplicate self-updates.
 - **Safety & Power-User CLI** — Supports `--dry-run`, `--check-only`, `--only`, `--exclude`, `--json`, `--no-notes`, `--history`, and persistent configuration at `~/.config/mac-upgrader/config.toml`.
-- **First-Run Global Install** — Detects if the binary is not yet reachable globally and offers to install `mac-updater` on your `PATH` (via a symlink in `~/.local/bin` / writable `PATH` directory, or a shell alias fallback), with automatic collision detection.
+- **First-Run Global Install** — Detects if the binary is not yet reachable globally and offers to install `mac-upgrader` on your `PATH` (via a symlink in `~/.local/bin` / writable `PATH` directory, or a shell alias fallback), with automatic collision detection.
 - **Upgrade History Log** — Records every upgrade (`old -> new`, status, duration) to `~/.local/state/mac-upgrader/history.jsonl` so you always know what changed.
 
 ## Supported Package Systems
@@ -80,9 +80,10 @@ Flags:
   --json              Output check results as JSON (implies --check-only)
   --no-notes          Disable fetching GitHub/registry release notes
   --greedy-casks      Include auto-updating Homebrew casks in outdated checks
+  --no-brew-update    Skip running `brew update` before checking Homebrew
   --history           Show recent upgrade history log and exit
   --list-managers     List all supported package managers and detection status
-  --install-global    Install global `mac-updater` command (symlink on PATH or shell alias)
+  --install-global    Install global `mac-upgrader` command (symlink on PATH or shell alias)
   --uninstall-global  Remove previously installed global command/alias
   --version           Print version information
 ```
@@ -92,9 +93,9 @@ Flags:
 | Key | Action |
 |---|---|
 | `↑` / `↓` or `j` / `k` | Move cursor |
-| `Space` | Toggle selection |
-| `a` | Select / deselect all visible items |
-| `m` | Select all safe (non-major) updates *(Update Selection screen)* |
+| `Space` | Toggle selection (cycles `[✓]` major → `[◐]` minor only → `[ ]` skip when both exist) |
+| `a` | Select / deselect all visible items (full upgrades) |
+| `m` | Select minors/patches only (`[◐]` minor target where available; skips MAJOR jumps) |
 | `/` | Filter list by name or manager |
 | `i` | Toggle Release Notes & Breaking Changes inspector *(Update Selection screen)* |
 | `Enter` | Confirm selection and proceed |

@@ -28,7 +28,9 @@ func (p *CargoProvider) Category() core.Category { return core.CategoryLanguage 
 func (p *CargoProvider) Detect(ctx context.Context) core.Detection {
 	rustupPath, rustupErr := p.runner.LookPath("rustup")
 	cargoPath, cargoErr := p.runner.LookPath("cargo")
-	if rustupErr != nil && cargoErr != nil {
+	_, cargoUpdateErr := p.runner.LookPath("cargo-install-update")
+	// If neither rustup nor cargo-install-update is present, Cargo cannot check for updates.
+	if rustupErr != nil && (cargoErr != nil || cargoUpdateErr != nil) {
 		return core.Detection{Available: false}
 	}
 
@@ -50,7 +52,7 @@ func (p *CargoProvider) Detect(ctx context.Context) core.Detection {
 	}
 
 	note := ""
-	if _, err := p.runner.LookPath("cargo-install-update"); err != nil {
+	if cargoUpdateErr != nil {
 		note = "install cargo-update to also check Cargo binaries"
 	}
 

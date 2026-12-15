@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/miskith/mac-upgrader/internal/notes"
 	"github.com/miskith/mac-upgrader/internal/provider"
 	"github.com/miskith/mac-upgrader/internal/selfinstall"
+	"github.com/miskith/mac-upgrader/internal/semver"
 )
 
 // Screen enumerates the interactive workflow stages.
@@ -61,9 +63,17 @@ type checkState struct {
 	result   core.CheckResult
 }
 
+type selectMode int
+
+const (
+	selectNone  selectMode = iota // [ ] skip
+	selectMinor                   // [◐] minor/patch safe target only
+	selectFull                    // [✓] full / latest (including major)
+)
+
 type updateItem struct {
-	update   core.Update
-	selected bool
+	update core.Update
+	mode   selectMode
 }
 
 // Messages flowing through Bubble Tea's Update loop.
@@ -82,7 +92,7 @@ type notesLoadedMsg struct {
 }
 
 type upgradeEvent struct {
-	kind   string // "start", "log", "done", "all_done"
+	kind   string // "log", "done"
 	index  int
 	line   string
 	result core.UpgradeResult
@@ -91,6 +101,13 @@ type upgradeEvent struct {
 type upgradeEventMsg struct {
 	ev     upgradeEvent
 	closed bool
+}
+
+type sudoUpgradeDoneMsg struct {
+	index    int
+	cmdStr   string
+	err      error
+	duration time.Duration
 }
 
 type cleanupDoneMsg struct {
@@ -248,26 +265,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case upgradeEventMsg:
-		if msg.closed || msg.ev.kind == "all_done" {
-			m.activeCancel = nil
-			m.totalDuration = time.Since(m.upgradeStart)
-			m.screen = ScreenSummary
-			m.summaryCursor = 0
+		if msg.closed {
 			return m, nil
 		}
 		switch msg.ev.kind {
-		case "start":
-			m.upgradeIndex = msg.ev.index
-			m.upgradeLogs = nil
 		case "log":
 			m.upgradeLogs = append(m.upgradeLogs, ansi.Strip(msg.ev.line))
 			if len(m.upgradeLogs) > 40 {
 				m.upgradeLogs = m.upgradeLogs[len(m.upgradeLogs)-40:]
 			}
+			return m, waitForUpgradeEvent(m.upgradeChan)
 		case "done":
+			m.activeCancel = nil
 			m.results = append(m.results, msg.ev.result)
+			m.upgradeIndex++
+			return m.advanceUpgradeQueue()
 		}
-		return m, waitForUpgradeEvent(m.upgradeChan)
+		return m, nil
+
+	case sudoUpgradeDoneMsg:
+		upd := m.upgradeQueue[msg.index]
+		res := core.UpgradeResult{
+			Update:   upd,
+			Success:  msg.err == nil,
+			Command:  msg.cmdStr,
+			Duration: msg.duration,
+		}
+		if msg.err != nil {
+			res.Error = msg.err.Error()
+		}
+		if m.opts.HistoryStore != nil {
+			_ = m.opts.HistoryStore.Record(res)
+		}
+		m.results = append(m.results, res)
+		m.upgradeIndex++
+		return m.advanceUpgradeQueue()
 
 	case cleanupDoneMsg:
 		if msg.seq != m.cleanupSeq {
@@ -297,15 +329,11 @@ func (m *Model) populateDetected(statuses []core.ProviderStatus) {
 	m.providerCursor = 0
 	for _, st := range statuses {
 		if st.Detection.Available {
-			// Skip pre-selecting tools that are pure no-ops when Homebrew-managed
-			// (e.g. flutter via brew-cask), while still showing them in the list.
-			preselect := true
-			if st.Provider.ID() == "flutter" && st.Detection.BrewManaged {
-				preselect = false
-			}
+			// Leave privileged managers (macOS softwareupdate, system Ruby gem)
+			// unselected by default; selecting them will prompt via sudo during upgrade.
 			m.availableProviders = append(m.availableProviders, providerItem{
 				status:   st,
-				selected: preselect,
+				selected: !st.Detection.NeedsSudo,
 			})
 		} else {
 			m.unavailableProviders = append(m.unavailableProviders, st)
@@ -335,8 +363,8 @@ func (m *Model) finishChecking() {
 		})
 		for _, u := range filtered {
 			m.updates = append(m.updates, updateItem{
-				update:   u,
-				selected: true,
+				update: u,
+				mode:   selectFull,
 			})
 		}
 	}
@@ -577,24 +605,36 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ":
 		if m.updateCursor >= 0 && m.updateCursor < len(visible) {
 			idx := visible[m.updateCursor]
-			m.updates[idx].selected = !m.updates[idx].selected
+			m.updates[idx].cycleMode()
 		}
 	case "a":
-		allSelected := true
+		allFull := true
 		for _, idx := range visible {
-			if !m.updates[idx].selected {
-				allSelected = false
+			if m.updates[idx].mode != selectFull {
+				allFull = false
 				break
 			}
 		}
+		nextMode := selectFull
+		if allFull {
+			nextMode = selectNone
+		}
 		for _, idx := range visible {
-			m.updates[idx].selected = !allSelected
+			m.updates[idx].mode = nextMode
 		}
 	case "m":
 		for _, idx := range visible {
-			m.updates[idx].selected = m.updates[idx].update.Bump != core.BumpMajor
+			u := m.updates[idx].update
+			switch {
+			case u.Bump != core.BumpMajor:
+				m.updates[idx].mode = selectFull
+			case u.HasSafeAlternative():
+				m.updates[idx].mode = selectMinor
+			default:
+				m.updates[idx].mode = selectNone
+			}
 		}
-		m.statusBanner = "Selected non-major updates only (skipped MAJOR bumps)."
+		m.statusBanner = "Selected minors/patches only ([◐] minor target where available; skipped MAJOR bumps)."
 	case "i", "tab":
 		if len(visible) > 0 {
 			m.showInspector = !m.showInspector
@@ -698,11 +738,40 @@ func (m Model) selectedProviders() []core.Provider {
 	return out
 }
 
+func (it *updateItem) cycleMode() {
+	if it.update.HasSafeAlternative() {
+		switch it.mode {
+		case selectFull:
+			it.mode = selectMinor
+		case selectMinor:
+			it.mode = selectNone
+		default:
+			it.mode = selectFull
+		}
+		return
+	}
+	if it.mode == selectNone {
+		it.mode = selectFull
+	} else {
+		it.mode = selectNone
+	}
+}
+
+func (it updateItem) effectiveUpdate() core.Update {
+	u := it.update
+	if it.mode == selectMinor && u.HasSafeAlternative() {
+		u.LatestVersion = u.SafeVersion
+		u.Command = u.SafeCommand
+		u.Bump = semver.ClassifyBump(u.CurrentVersion, u.SafeVersion)
+	}
+	return u
+}
+
 func (m Model) selectedUpdates() []core.Update {
 	var out []core.Update
 	for _, item := range m.updates {
-		if item.selected {
-			out = append(out, item.update)
+		if item.mode != selectNone {
+			out = append(out, item.effectiveUpdate())
 		}
 	}
 	return out
@@ -818,20 +887,57 @@ func (m *Model) fetchFocusedNotesCmd() tea.Cmd {
 
 func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
 	m.cancelActive()
-	ctx, cancel := context.WithCancel(context.Background())
-	m.activeCancel = cancel
-
 	m.screen = ScreenUpgrading
 	m.upgradeQueue = selected
 	m.upgradeIndex = 0
 	m.upgradeLogs = nil
 	m.results = nil
 	m.upgradeStart = time.Now()
+	return m.advanceUpgradeQueue()
+}
 
-	providerMap := make(map[string]core.Provider, len(m.opts.Providers))
-	for _, p := range m.opts.Providers {
-		providerMap[p.ID()] = p
+func (m Model) advanceUpgradeQueue() (Model, tea.Cmd) {
+	if m.upgradeIndex >= len(m.upgradeQueue) {
+		m.activeCancel = nil
+		m.totalDuration = time.Since(m.upgradeStart)
+		m.screen = ScreenSummary
+		m.summaryCursor = 0
+		return m, nil
 	}
+
+	idx := m.upgradeIndex
+	upd := m.upgradeQueue[idx]
+	m.upgradeLogs = nil
+
+	cmdArgs := upd.Command
+	if len(cmdArgs) == 0 {
+		for _, p := range m.opts.Providers {
+			if p.ID() == upd.ProviderID {
+				cmdArgs = p.UpgradeCommand(upd)
+				break
+			}
+		}
+	}
+
+	// Privileged upgrades (macOS softwareupdate, system Ruby gem) suspend the TUI
+	// via tea.ExecProcess so sudo can prompt the user natively for Touch ID / password.
+	if !m.opts.DryRun && upd.NeedsSudo && len(cmdArgs) > 0 {
+		sudoArgs := append([]string(nil), cmdArgs...)
+		cmdStr := "sudo " + strings.Join(sudoArgs, " ")
+		start := time.Now()
+		c := exec.Command("sudo", sudoArgs...)
+		return m, tea.ExecProcess(c, func(err error) tea.Msg {
+			return sudoUpgradeDoneMsg{
+				index:    idx,
+				cmdStr:   cmdStr,
+				err:      err,
+				duration: time.Since(start),
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.activeCancel = cancel
 
 	ch := make(chan upgradeEvent, 64)
 	m.upgradeChan = ch
@@ -850,65 +956,52 @@ func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
 
 	go func() {
 		defer close(ch)
-		for idx, upd := range selected {
-			if ctx.Err() != nil {
-				return
-			}
-			if !emit(upgradeEvent{kind: "start", index: idx}) {
-				return
-			}
-			start := time.Now()
-			prov := providerMap[upd.ProviderID]
-			cmdArgs := upd.Command
-			if len(cmdArgs) == 0 && prov != nil {
-				cmdArgs = prov.UpgradeCommand(upd)
-			}
-			cmdStr := strings.Join(cmdArgs, " ")
+		start := time.Now()
+		cmdStr := strings.Join(cmdArgs, " ")
+		if upd.NeedsSudo {
+			cmdStr = "sudo " + cmdStr
+		}
 
-			var outBuf strings.Builder
-			var runErr error
-			if dryRun {
-				line := "[dry-run] would run: " + cmdStr
+		var outBuf strings.Builder
+		var runErr error
+		if dryRun {
+			line := "[dry-run] would run: " + cmdStr
+			outBuf.WriteString(line + "\n")
+			emit(upgradeEvent{kind: "log", index: idx, line: line})
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+		} else if len(cmdArgs) == 0 || runner == nil {
+			runErr = fmt.Errorf("no upgrade command available for %s", upd.Name)
+		} else {
+			emit(upgradeEvent{kind: "log", index: idx, line: "$ " + cmdStr})
+			runErr = runner.RunStream(ctx, func(line string) {
 				outBuf.WriteString(line + "\n")
 				emit(upgradeEvent{kind: "log", index: idx, line: line})
-				select {
-				case <-time.After(80 * time.Millisecond):
-				case <-ctx.Done():
-					return
-				}
-			} else if len(cmdArgs) == 0 || runner == nil {
-				runErr = fmt.Errorf("no upgrade command available for %s", upd.Name)
-			} else {
-				emit(upgradeEvent{kind: "log", index: idx, line: "$ " + cmdStr})
-				runErr = runner.RunStream(ctx, func(line string) {
-					outBuf.WriteString(line + "\n")
-					emit(upgradeEvent{kind: "log", index: idx, line: line})
-				}, cmdArgs[0], cmdArgs[1:]...)
-			}
-
-			if ctx.Err() != nil {
-				return
-			}
-
-			res := core.UpgradeResult{
-				Update:   upd,
-				Success:  runErr == nil,
-				DryRun:   dryRun,
-				Command:  cmdStr,
-				Output:   strings.TrimSpace(outBuf.String()),
-				Duration: time.Since(start),
-			}
-			if runErr != nil {
-				res.Error = runErr.Error()
-			}
-			if histStore != nil {
-				_ = histStore.Record(res)
-			}
-			if !emit(upgradeEvent{kind: "done", index: idx, result: res}) {
-				return
-			}
+			}, cmdArgs[0], cmdArgs[1:]...)
 		}
-		emit(upgradeEvent{kind: "all_done"})
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		res := core.UpgradeResult{
+			Update:   upd,
+			Success:  runErr == nil,
+			DryRun:   dryRun,
+			Command:  cmdStr,
+			Output:   strings.TrimSpace(outBuf.String()),
+			Duration: time.Since(start),
+		}
+		if runErr != nil {
+			res.Error = runErr.Error()
+		}
+		if histStore != nil {
+			_ = histStore.Record(res)
+		}
+		emit(upgradeEvent{kind: "done", index: idx, result: res})
 	}()
 
 	return m, waitForUpgradeEvent(ch)

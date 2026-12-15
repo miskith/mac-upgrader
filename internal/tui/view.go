@@ -125,7 +125,7 @@ func (m Model) renderHelp(iw int) string {
 		if len(m.updates) == 0 {
 			text = "b back to managers · enter/q quit"
 		} else {
-			text = "↑/↓ move · space toggle · a all · m non-major · i release notes · / filter · b back · enter upgrade · q quit"
+			text = "↑/↓ move · space cycle [✓]/[◐]/[ ] · a all/none · m minors only · i notes · / filter · b back · enter upgrade · q quit"
 		}
 	case ScreenUpgrading:
 		text = "Upgrading selected packages sequentially · ctrl+c abort"
@@ -384,11 +384,12 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		usedBottom += 2
 	}
 	if m.updateCursor >= 0 && m.updateCursor < len(visible) {
-		focused := m.updates[visible[m.updateCursor]].update
+		focusedItem := m.updates[visible[m.updateCursor]]
+		focused := focusedItem.effectiveUpdate()
 		if m.showInspector {
 			inspectorStr = m.renderInspector(focused, iw)
 			usedBottom += lipgloss.Height(inspectorStr) + 1
-		} else if focused.Notes != nil && focused.Notes.HasBreaking && len(focused.Notes.Breaking) > 0 {
+		} else if focusedItem.mode != selectMinor && focused.Notes != nil && focused.Notes.HasBreaking && len(focused.Notes.Breaking) > 0 {
 			inlineCallout = m.theme.breakingWarn.Render("⚠ Breaking note: "+truncate(focused.Notes.Breaking[0], max(30, iw-38))) +
 				" " + m.theme.subtle.Render("(press i for details)")
 			usedBottom += 2
@@ -431,7 +432,7 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 	for row := start; row < end; row++ {
 		idx := visible[row]
 		item := m.updates[idx]
-		u := item.update
+		u := item.effectiveUpdate()
 
 		pointer := "  "
 		if row == m.updateCursor {
@@ -439,8 +440,11 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		}
 
 		box := m.theme.uncheckedBox.Render("[ ]")
-		if item.selected {
+		switch item.mode {
+		case selectFull:
 			box = m.theme.checkedBox.Render("[✓]")
+		case selectMinor:
+			box = m.theme.badgeMinor.Render("[◐]")
 		}
 
 		provTag := m.theme.providerTag.Render(padRight(truncate(u.ProviderID, provW), provW))
@@ -463,10 +467,14 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		rowStr := fmt.Sprintf("%s%s %s %s %s %s", pointer, box, provTag, pkgName, verDiff, badge)
 
 		noteHint := ""
-		if m.loadingNotes[u.Key()] {
+		if item.mode == selectMinor {
+			noteHint = " " + m.theme.subtle.Render("(major: "+item.update.LatestVersion+")")
+		} else if m.loadingNotes[u.Key()] {
 			noteHint = " " + m.theme.subtle.Render(m.spinner.View()+" notes")
 		} else if u.Notes != nil && u.Notes.HasBreaking {
 			noteHint = " " + m.theme.breakingWarn.Render("⚠ breaking")
+		} else if u.NeedsSudo {
+			noteHint = " " + m.theme.warningText.Render("sudo")
 		}
 		if noteHint != "" && lipgloss.Width(rowStr)+lipgloss.Width(noteHint) <= iw {
 			rowStr += noteHint

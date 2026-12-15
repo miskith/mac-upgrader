@@ -34,12 +34,14 @@ type Detection struct {
 	BinaryPath  string `json:"binary_path,omitempty"`
 	Version     string `json:"version,omitempty"`
 	BrewManaged bool   `json:"brew_managed,omitempty"`
+	NeedsSudo   bool   `json:"needs_sudo,omitempty"`
 	Note        string `json:"note,omitempty"`
 }
 
 // CheckOptions configures how providers scan for outdated packages.
 type CheckOptions struct {
-	GreedyCasks bool
+	GreedyCasks    bool
+	SkipBrewUpdate bool
 }
 
 // ReleaseNotes holds fetched changelog and breaking-change metadata for an update.
@@ -61,12 +63,24 @@ type Update struct {
 	TargetID       string            `json:"target_id,omitempty"`
 	CurrentVersion string            `json:"current_version"`
 	LatestVersion  string            `json:"latest_version"`
+	SafeVersion    string            `json:"safe_version,omitempty"` // optional highest minor/patch within current major
 	Bump           BumpType          `json:"bump"`
+	NeedsSudo      bool              `json:"needs_sudo,omitempty"`
 	Homepage       string            `json:"homepage,omitempty"`
 	RepoURL        string            `json:"repo_url,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	Command        []string          `json:"command,omitempty"`
+	SafeCommand    []string          `json:"safe_command,omitempty"`
 	Notes          *ReleaseNotes     `json:"notes,omitempty"`
+}
+
+// HasSafeAlternative reports whether this major update also has a known minor/patch target.
+func (u Update) HasSafeAlternative() bool {
+	return u.Bump == BumpMajor &&
+		u.SafeVersion != "" &&
+		u.SafeVersion != u.CurrentVersion &&
+		u.SafeVersion != u.LatestVersion &&
+		len(u.SafeCommand) > 0
 }
 
 // Key uniquely identifies an update across providers.

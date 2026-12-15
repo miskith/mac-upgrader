@@ -31,15 +31,17 @@ func (p *GemProvider) Detect(ctx context.Context) core.Detection {
 		return core.Detection{Available: false}
 	}
 	res, _ := p.runner.Run(ctx, "gem", "--version")
+	needsSudo := strings.HasPrefix(path, "/usr/bin/")
 	note := ""
-	if strings.HasPrefix(path, "/usr/bin/") {
-		note = "macOS system Ruby (may require --user-install or Homebrew Ruby)"
+	if needsSudo {
+		note = "macOS system Ruby (requires admin privileges)"
 	}
 	return core.Detection{
 		Available:   true,
 		BinaryPath:  path,
 		Version:     detect.FirstLine(res.Stdout),
 		BrewManaged: detect.IsBrewManaged(p.runner, path),
+		NeedsSudo:   needsSudo,
 		Note:        note,
 	}
 }
@@ -48,6 +50,11 @@ func (p *GemProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 	res, err := p.runner.Run(ctx, "gem", "outdated")
 	if err != nil {
 		return nil, formatCmdErr("gem outdated", res, err)
+	}
+
+	needsSudo := false
+	if path, lpErr := p.runner.LookPath("gem"); lpErr == nil && strings.HasPrefix(path, "/usr/bin/") {
+		needsSudo = true
 	}
 
 	var updates []core.Update
@@ -66,6 +73,7 @@ func (p *GemProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 			CurrentVersion: cur,
 			LatestVersion:  lat,
 			Bump:           semver.ClassifyBump(cur, lat),
+			NeedsSudo:      needsSudo,
 			Homepage:       "https://rubygems.org/gems/" + name,
 		})
 	}

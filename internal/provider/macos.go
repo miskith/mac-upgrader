@@ -37,7 +37,8 @@ func (p *MacOSProvider) Detect(ctx context.Context) core.Detection {
 		Available:  true,
 		BinaryPath: path,
 		Version:    detect.FirstLine(res.Stdout),
-		Note:       "installing system updates requires admin privileges",
+		NeedsSudo:  true,
+		Note:       "requires admin privileges (will prompt via sudo)",
 	}
 }
 
@@ -68,6 +69,7 @@ func (p *MacOSProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 					CurrentVersion: "installed",
 					LatestVersion:  ver,
 					Bump:           core.BumpUnknown,
+					NeedsSudo:      true,
 				})
 				pendingLabel = ""
 			}

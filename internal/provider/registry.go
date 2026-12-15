@@ -13,6 +13,7 @@ import (
 
 	"github.com/miskith/mac-upgrader/internal/core"
 	"github.com/miskith/mac-upgrader/internal/detect"
+	"github.com/miskith/mac-upgrader/internal/semver"
 )
 
 const (
@@ -143,6 +144,8 @@ func DetectAll(ctx context.Context, providers []core.Provider, concurrency int) 
 }
 
 // CheckAll checks updates concurrently across providers, calling onResult as each finishes.
+// When Homebrew providers are included and opts.SkipBrewUpdate is false, `brew update` runs
+// once before querying Homebrew so results reflect the latest tap metadata.
 func CheckAll(
 	ctx context.Context,
 	providers []core.Provider,
@@ -153,6 +156,32 @@ func CheckAll(
 	if concurrency <= 0 {
 		concurrency = 6
 	}
+
+	// Coordinate a single `brew update` shared across brew-formula and brew-cask.
+	var brewUpdateOnce sync.Once
+	var brewRunner detect.Runner
+	for _, p := range providers {
+		switch bp := p.(type) {
+		case *BrewFormulaProvider:
+			brewRunner = bp.runner
+		case *BrewCaskProvider:
+			brewRunner = bp.runner
+		}
+		if brewRunner != nil {
+			break
+		}
+	}
+	ensureBrewUpdated := func() {
+		if opts.SkipBrewUpdate || brewRunner == nil {
+			return
+		}
+		brewUpdateOnce.Do(func() {
+			updCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			_, _ = brewRunner.Run(updCtx, "brew", "update")
+		})
+	}
+
 	results := make([]core.CheckResult, len(providers))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -170,6 +199,9 @@ func CheckAll(
 			}
 
 			start := time.Now()
+			if prov.ID() == "brew-formula" || prov.ID() == "brew-cask" {
+				ensureBrewUpdated()
+			}
 			checkCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
 			defer cancel()
 
@@ -265,6 +297,7 @@ type pypiResponse struct {
 		HomePage    string            `json:"home_page"`
 		ProjectURLs map[string]string `json:"project_urls"`
 	} `json:"info"`
+	Releases map[string][]any `json:"releases"`
 }
 
 var pypiRepoKeyPriority = []string{
@@ -278,11 +311,11 @@ var pypiRepoKeyPriority = []string{
 	"changelog",
 }
 
-func fetchPyPILatest(ctx context.Context, client *http.Client, pkg string) (version, homepage, repoURL string, err error) {
+func fetchPyPILatest(ctx context.Context, client *http.Client, pkg, currentVersion string) (version, safeVersion, homepage, repoURL string, err error) {
 	u := "https://pypi.org/pypi/" + url.PathEscape(pkg) + "/json"
 	var resp pypiResponse
 	if err := fetchJSON(ctx, client, u, &resp); err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	homepage = resp.Info.HomePage
 
@@ -307,5 +340,23 @@ func fetchPyPILatest(ctx context.Context, client *http.Client, pkg string) (vers
 	if repoURL == "" && strings.Contains(homepage, "github.com/") && !strings.Contains(strings.ToLower(homepage), "github.com/sponsors/") {
 		repoURL = homepage
 	}
-	return resp.Info.Version, homepage, repoURL, nil
+
+	// When the latest release is a major bump, find the highest stable release in the current major.
+	if curV, okCur := semver.Parse(currentVersion); okCur && semver.ClassifyBump(currentVersion, resp.Info.Version) == core.BumpMajor {
+		var bestV semver.Version
+		var bestStr string
+		for relVer := range resp.Releases {
+			rv, ok := semver.Parse(relVer)
+			if !ok || rv.Prerelease != "" || rv.Major != curV.Major {
+				continue
+			}
+			if semver.Compare(rv, curV) > 0 && (bestStr == "" || semver.Compare(rv, bestV) > 0) {
+				bestV = rv
+				bestStr = relVer
+			}
+		}
+		safeVersion = bestStr
+	}
+
+	return resp.Info.Version, safeVersion, homepage, repoURL, nil
 }

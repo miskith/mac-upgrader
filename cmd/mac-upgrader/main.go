@@ -40,6 +40,7 @@ func main() {
 		jsonOut         bool
 		noNotes         bool
 		greedyCasks     bool
+		noBrewUpdate    bool
 		showHistory     bool
 		listManagers    bool
 		installGlobal   bool
@@ -56,9 +57,10 @@ func main() {
 	flag.BoolVar(&jsonOut, "json", false, "Output check results as JSON (implies --check-only)")
 	flag.BoolVar(&noNotes, "no-notes", false, "Disable fetching GitHub/registry release notes")
 	flag.BoolVar(&greedyCasks, "greedy-casks", false, "Include auto-updating Homebrew casks")
+	flag.BoolVar(&noBrewUpdate, "no-brew-update", false, "Skip running `brew update` before checking Homebrew")
 	flag.BoolVar(&showHistory, "history", false, "Display recent upgrade history and exit")
 	flag.BoolVar(&listManagers, "list-managers", false, "List all supported package managers and detection status")
-	flag.BoolVar(&installGlobal, "install-global", false, "Install global `mac-updater` command (symlink on PATH or shell alias) and exit")
+	flag.BoolVar(&installGlobal, "install-global", false, "Install global `mac-upgrader` command (symlink on PATH or shell alias) and exit")
 	flag.BoolVar(&uninstallGlobal, "uninstall-global", false, "Remove previously installed global command/alias and exit")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.IntVar(&concurrencyFlag, "concurrency", 0, "Maximum concurrent update checks (default from config or 6)")
@@ -134,7 +136,10 @@ func main() {
 		return
 	}
 
-	checkOpts := core.CheckOptions{GreedyCasks: cfg.GreedyCasks}
+	checkOpts := core.CheckOptions{
+		GreedyCasks:    cfg.GreedyCasks,
+		SkipBrewUpdate: noBrewUpdate,
+	}
 	notesFetcher := notes.NewFetcher(httpClient, githubToken)
 
 	if checkOnly || jsonOut {

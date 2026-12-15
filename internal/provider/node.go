@@ -77,13 +77,17 @@ func (p *NPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 		if info.Latest == "" || info.Current == info.Latest {
 			continue
 		}
+		bump := semver.ClassifyBump(info.Current, info.Latest)
+		safeVer, safeCmd := safeTarget(info.Current, info.Wanted, info.Latest, bump, []string{"npm", "install", "-g", name + "@" + info.Wanted})
 		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
 			CurrentVersion: info.Current,
 			LatestVersion:  info.Latest,
-			Bump:           semver.ClassifyBump(info.Current, info.Latest),
+			SafeVersion:    safeVer,
+			SafeCommand:    safeCmd,
+			Bump:           bump,
 			Homepage:       "https://www.npmjs.com/package/" + name,
 		})
 	}
@@ -137,6 +141,7 @@ func (p *PNPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 
 	var parsed map[string]struct {
 		Current string `json:"current"`
+		Wanted  string `json:"wanted"`
 		Latest  string `json:"latest"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
@@ -148,13 +153,17 @@ func (p *PNPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 		if info.Latest == "" || info.Current == info.Latest {
 			continue
 		}
+		bump := semver.ClassifyBump(info.Current, info.Latest)
+		safeVer, safeCmd := safeTarget(info.Current, info.Wanted, info.Latest, bump, []string{"pnpm", "add", "-g", name + "@" + info.Wanted})
 		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
 			CurrentVersion: info.Current,
 			LatestVersion:  info.Latest,
-			Bump:           semver.ClassifyBump(info.Current, info.Latest),
+			SafeVersion:    safeVer,
+			SafeCommand:    safeCmd,
+			Bump:           bump,
 			Homepage:       "https://www.npmjs.com/package/" + name,
 		})
 	}
@@ -185,18 +194,18 @@ func (p *YarnProvider) Detect(ctx context.Context) core.Detection {
 	}
 	res, runErr := p.runner.Run(ctx, "yarn", "--version")
 	ver := detect.FirstLine(res.Stdout)
-	note := ""
-	if runErr != nil && strings.Contains(strings.ToLower(res.Stderr), "corepack") {
-		note = "Corepack shim (Yarn not downloaded yet)"
-		ver = ""
-	} else if v, ok := semver.Parse(ver); ok && v.Major >= 2 {
-		note = "Yarn Berry (2+) has no global package store"
+	// Hide Yarn when it's an unactivated Corepack shim or Yarn Berry (2+),
+	// which has no global package store.
+	if runErr != nil || ver == "" {
+		return core.Detection{Available: false}
+	}
+	if v, ok := semver.Parse(ver); ok && v.Major >= 2 {
+		return core.Detection{Available: false}
 	}
 	return core.Detection{
 		Available:  true,
 		BinaryPath: path,
 		Version:    ver,
-		Note:       note,
 	}
 }
 
@@ -261,17 +270,21 @@ func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			if len(row) < 4 {
 				continue
 			}
-			name, cur, lat := row[0], row[1], row[3]
+			name, cur, wanted, lat := row[0], row[1], row[2], row[3]
 			if lat == "" || cur == lat {
 				continue
 			}
+			bump := semver.ClassifyBump(cur, lat)
+			safeVer, safeCmd := safeTarget(cur, wanted, lat, bump, []string{"yarn", "global", "add", name + "@" + wanted})
 			updates = append(updates, core.Update{
 				ProviderID:     p.ID(),
 				ProviderName:   p.Name(),
 				Name:           name,
 				CurrentVersion: cur,
 				LatestVersion:  lat,
-				Bump:           semver.ClassifyBump(cur, lat),
+				SafeVersion:    safeVer,
+				SafeCommand:    safeCmd,
+				Bump:           bump,
 				Homepage:       "https://www.npmjs.com/package/" + name,
 			})
 		}
@@ -462,4 +475,16 @@ func (p *BunProvider) UpgradeCommand(upd core.Update) []string {
 		return []string{"bun", "upgrade"}
 	}
 	return []string{"bun", "update", "-g", "--latest", upd.Name}
+}
+
+func safeTarget(current, wanted, latest string, bump core.BumpType, cmd []string) (string, []string) {
+	if bump != core.BumpMajor || wanted == "" || wanted == current || wanted == latest {
+		return "", nil
+	}
+	curV, ok1 := semver.Parse(current)
+	wanV, ok2 := semver.Parse(wanted)
+	if !ok1 || !ok2 || wanV.Major != curV.Major || semver.Compare(wanV, curV) <= 0 {
+		return "", nil
+	}
+	return wanted, cmd
 }

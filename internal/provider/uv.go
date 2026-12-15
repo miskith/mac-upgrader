@@ -67,7 +67,7 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, "uv")
+			latest, _, homepage, repo, err := fetchPyPILatest(ctx, p.client, "uv", det.Version)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -110,7 +110,7 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, name)
+				latest, safeVer, homepage, repo, err := fetchPyPILatest(ctx, p.client, name, current)
 				if err != nil {
 					if !isNotFoundErr(err) {
 						mu.Lock()
@@ -127,6 +127,10 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 				curV, ok1 := semver.Parse(current)
 				latV, ok2 := semver.Parse(latest)
 				if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
+					var safeCmd []string
+					if safeVer != "" {
+						safeCmd = []string{"uv", "tool", "install", "--upgrade", name + "==" + safeVer}
+					}
 					mu.Lock()
 					updates = append(updates, core.Update{
 						ProviderID:     p.ID(),
@@ -134,6 +138,8 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 						Name:           name,
 						CurrentVersion: current,
 						LatestVersion:  latest,
+						SafeVersion:    safeVer,
+						SafeCommand:    safeCmd,
 						Bump:           semver.ClassifyBump(current, latest),
 						Homepage:       homepage,
 						RepoURL:        repo,
