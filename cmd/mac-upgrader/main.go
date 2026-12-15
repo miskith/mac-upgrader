@@ -17,6 +17,7 @@ import (
 	"github.com/miskith/mac-upgrader/internal/history"
 	"github.com/miskith/mac-upgrader/internal/notes"
 	"github.com/miskith/mac-upgrader/internal/provider"
+	"github.com/miskith/mac-upgrader/internal/selfinstall"
 	"github.com/miskith/mac-upgrader/internal/tui"
 )
 
@@ -38,6 +39,8 @@ func main() {
 		greedyCasks     bool
 		showHistory     bool
 		listManagers    bool
+		installGlobal   bool
+		uninstallGlobal bool
 		showVersion     bool
 		concurrencyFlag int
 	)
@@ -52,12 +55,35 @@ func main() {
 	flag.BoolVar(&greedyCasks, "greedy-casks", false, "Include auto-updating Homebrew casks")
 	flag.BoolVar(&showHistory, "history", false, "Display recent upgrade history and exit")
 	flag.BoolVar(&listManagers, "list-managers", false, "List all supported package managers and detection status")
+	flag.BoolVar(&installGlobal, "install-global", false, "Install global `mac-updater` command (symlink on PATH or shell alias) and exit")
+	flag.BoolVar(&uninstallGlobal, "uninstall-global", false, "Remove previously installed global command/alias and exit")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.IntVar(&concurrencyFlag, "concurrency", 0, "Maximum concurrent update checks (default from config or 6)")
 	flag.Parse()
 
 	if showVersion {
 		fmt.Printf("mac-upgrader %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
+
+	if installGlobal {
+		st := selfinstall.Check()
+		msg, err := selfinstall.Install(st)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error installing global command: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(msg)
+		return
+	}
+
+	if uninstallGlobal {
+		msg, err := selfinstall.Uninstall()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error removing global command: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(msg)
 		return
 	}
 
@@ -108,17 +134,20 @@ func main() {
 		return
 	}
 
+	installStatus := selfinstall.Check()
+
 	model := tui.NewModel(tui.Options{
-		Providers:    providers,
-		Runner:       runner,
-		NotesFetcher: notesFetcher,
-		HistoryStore: histStore,
-		CheckOpts:    checkOpts,
-		Pinned:       cfg.Pin,
-		DryRun:       dryRun,
-		FetchNotes:   cfg.FetchNotes,
-		Concurrency:  cfg.Concurrency,
-		Version:      "v" + strings.TrimPrefix(version, "v"),
+		Providers:     providers,
+		Runner:        runner,
+		NotesFetcher:  notesFetcher,
+		HistoryStore:  histStore,
+		InstallStatus: &installStatus,
+		CheckOpts:     checkOpts,
+		Pinned:        cfg.Pin,
+		DryRun:        dryRun,
+		FetchNotes:    cfg.FetchNotes,
+		Concurrency:   cfg.Concurrency,
+		Version:       "v" + strings.TrimPrefix(version, "v"),
 	})
 
 	prog := tea.NewProgram(model, tea.WithAltScreen())

@@ -10,6 +10,7 @@ type theme struct {
 	appTitle      lipgloss.Style
 	stepLabel     lipgloss.Style
 	dryRunBadge   lipgloss.Style
+	divider       lipgloss.Style
 	sectionHeader lipgloss.Style
 	subtle        lipgloss.Style
 	cursor        lipgloss.Style
@@ -29,6 +30,7 @@ type theme struct {
 	errorText     lipgloss.Style
 	warningText   lipgloss.Style
 	inspectorBox  lipgloss.Style
+	promptBox     lipgloss.Style
 	logBox        lipgloss.Style
 	helpBar       lipgloss.Style
 	filterPrompt  lipgloss.Style
@@ -58,6 +60,8 @@ func defaultTheme() theme {
 			Foreground(lipgloss.Color("#111827")).
 			Background(amber).
 			Padding(0, 1),
+		divider: lipgloss.NewStyle().
+			Foreground(border),
 		sectionHeader: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"}),
@@ -109,13 +113,16 @@ func defaultTheme() theme {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(accent).
 			Padding(0, 1),
+		promptBox: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(accent).
+			Padding(1, 2),
 		logBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(border).
 			Padding(0, 1),
 		helpBar: lipgloss.NewStyle().
-			Foreground(muted).
-			MarginTop(1),
+			Foreground(muted),
 		filterPrompt: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(amber),

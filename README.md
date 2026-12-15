@@ -15,6 +15,7 @@ Built as a single static Go binary powered by [Bubble Tea](https://github.com/ch
 - **Semver Badges & Breaking-Change Notes** — Flags `MAJOR`, `minor`, and `patch` bumps inline, automatically prefetches release notes & breaking-change excerpts for major version jumps, and lets you press `i` on any package to inspect its release notes on demand.
 - **Smart Conflict Prevention** — Detects tools installed via Homebrew (such as `uv`, `flutter`, or `composer`) so you never accidentally fight Homebrew's Cellar with duplicate self-updates.
 - **Safety & Power-User CLI** — Supports `--dry-run`, `--check-only`, `--only`, `--exclude`, `--json`, `--no-notes`, `--history`, and persistent configuration at `~/.config/mac-upgrader/config.toml`.
+- **First-Run Global Install** — Detects if the binary is not yet reachable globally and offers to install `mac-updater` on your `PATH` (via a symlink in `~/.local/bin` / writable `PATH` directory, or a shell alias fallback), with automatic collision detection.
 - **Upgrade History Log** — Records every upgrade (`old -> new`, status, duration) to `~/.local/state/mac-upgrader/history.jsonl` so you always know what changed.
 
 ## Supported Package Systems
@@ -79,6 +80,8 @@ Flags:
   --greedy-casks      Include auto-updating Homebrew casks in outdated checks
   --history           Show recent upgrade history log and exit
   --list-managers     List all supported package managers and detection status
+  --install-global    Install global `mac-updater` command (symlink on PATH or shell alias)
+  --uninstall-global  Remove previously installed global command/alias
   --version           Print version information
 ```
 

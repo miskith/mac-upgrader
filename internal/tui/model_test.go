@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/miskith/mac-upgrader/internal/core"
+	"github.com/miskith/mac-upgrader/internal/selfinstall"
 )
 
 type fakeProvider struct {
@@ -97,5 +99,86 @@ func TestTUIWorkflowTransitions(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "Release Notes") {
 		t.Fatalf("expected Release Notes panel in view")
+	}
+}
+
+func TestTUIResizesToTerminalWindow(t *testing.T) {
+	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+	m := NewModel(Options{Providers: []core.Provider{p}})
+	next, _ := m.Update(detectedMsg{
+		statuses: []core.ProviderStatus{{Provider: p, Detection: p.Detect(context.Background())}},
+	})
+	m = next.(Model)
+
+	// Resize to large terminal (160x48).
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 160, Height: 48})
+	m = next.(Model)
+	viewLarge := m.View()
+	if gotW := lipgloss.Width(viewLarge); gotW < 150 {
+		t.Fatalf("expected rendered width to grow with 160-col terminal, got %d", gotW)
+	}
+	if gotH := lipgloss.Height(viewLarge); gotH < 46 {
+		t.Fatalf("expected rendered height to grow with 48-row terminal, got %d", gotH)
+	}
+
+	// Resize back to compact terminal (80x24).
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = next.(Model)
+	viewSmall := m.View()
+	if gotW := lipgloss.Width(viewSmall); gotW != 80 {
+		t.Fatalf("expected rendered width 80 on compact terminal, got %d", gotW)
+	}
+	if gotH := lipgloss.Height(viewSmall); gotH != 24 {
+		t.Fatalf("expected rendered height 24 on compact terminal, got %d", gotH)
+	}
+}
+
+func TestFirstRunInstallPromptFlow(t *testing.T) {
+	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+	installed := false
+
+	st := &selfinstall.Status{
+		SuggestedName: "mac-updater",
+		Method:        selfinstall.MethodSymlink,
+		TargetPath:    "/Users/demo/.local/bin/mac-updater",
+		ExecPath:      "/Users/demo/mac-upgrader/bin/mac-upgrader",
+	}
+
+	m := NewModel(Options{
+		Providers:     []core.Provider{p},
+		InstallStatus: st,
+		OnInstall: func(s selfinstall.Status) (string, error) {
+			installed = true
+			return "Installed `mac-updater` → " + s.TargetPath, nil
+		},
+	})
+
+	if m.screen != ScreenInstallPrompt {
+		t.Fatalf("expected ScreenInstallPrompt initially, got %v", m.screen)
+	}
+	if !strings.Contains(m.View(), "mac-updater") {
+		t.Fatalf("expected install prompt to mention mac-updater")
+	}
+
+	// Background detection completes while user is still on prompt.
+	next, _ := m.Update(detectedMsg{
+		statuses: []core.ProviderStatus{{Provider: p, Detection: p.Detect(context.Background())}},
+	})
+	m = next.(Model)
+	if m.screen != ScreenInstallPrompt {
+		t.Fatalf("expected to remain on ScreenInstallPrompt until user responds")
+	}
+
+	// User presses 'y' to install globally.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	if !installed {
+		t.Fatalf("expected OnInstall callback to be invoked")
+	}
+	if m.screen != ScreenSelectProviders {
+		t.Fatalf("expected transition straight to ScreenSelectProviders since detection finished, got %v", m.screen)
+	}
+	if !strings.Contains(m.statusBanner, "mac-updater") {
+		t.Fatalf("expected confirmation banner mentioning mac-updater, got %q", m.statusBanner)
 	}
 }

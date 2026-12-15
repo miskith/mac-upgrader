@@ -16,13 +16,15 @@ import (
 	"github.com/miskith/mac-upgrader/internal/history"
 	"github.com/miskith/mac-upgrader/internal/notes"
 	"github.com/miskith/mac-upgrader/internal/provider"
+	"github.com/miskith/mac-upgrader/internal/selfinstall"
 )
 
 // Screen enumerates the interactive workflow stages.
 type Screen int
 
 const (
-	ScreenDetecting Screen = iota
+	ScreenInstallPrompt Screen = iota
+	ScreenDetecting
 	ScreenSelectProviders
 	ScreenChecking
 	ScreenSelectUpdates
@@ -32,16 +34,19 @@ const (
 
 // Options configures the TUI session.
 type Options struct {
-	Providers    []core.Provider
-	Runner       detect.Runner
-	NotesFetcher *notes.Fetcher
-	HistoryStore *history.Store
-	CheckOpts    core.CheckOptions
-	Pinned       []string
-	DryRun       bool
-	FetchNotes   bool
-	Concurrency  int
-	Version      string
+	Providers     []core.Provider
+	Runner        detect.Runner
+	NotesFetcher  *notes.Fetcher
+	HistoryStore  *history.Store
+	InstallStatus *selfinstall.Status
+	OnInstall     func(selfinstall.Status) (string, error)
+	OnDismiss     func() error
+	CheckOpts     core.CheckOptions
+	Pinned        []string
+	DryRun        bool
+	FetchNotes    bool
+	Concurrency   int
+	Version       string
 }
 
 type providerItem struct {
@@ -102,6 +107,10 @@ type Model struct {
 
 	spinner spinner.Model
 
+	// First-run global install prompt
+	installCursor int // 0 = Install, 1 = Not now, 2 = Don't ask again
+	detectedReady bool
+
 	// Detection & provider selection
 	availableProviders   []providerItem
 	unavailableProviders []core.ProviderStatus
@@ -138,6 +147,7 @@ type Model struct {
 	cleanupRunning bool
 	cleanupMessage string
 	statusBanner   string
+	statusIsError  bool
 }
 
 // NewModel builds the initial TUI model.
@@ -145,14 +155,26 @@ func NewModel(opts Options) Model {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 6
 	}
+	if opts.OnInstall == nil {
+		opts.OnInstall = selfinstall.Install
+	}
+	if opts.OnDismiss == nil {
+		opts.OnDismiss = selfinstall.Dismiss
+	}
+
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"})
 
+	initialScreen := ScreenDetecting
+	if opts.InstallStatus != nil && opts.InstallStatus.ShouldPrompt() {
+		initialScreen = ScreenInstallPrompt
+	}
+
 	return Model{
 		opts:         opts,
 		theme:        defaultTheme(),
-		screen:       ScreenDetecting,
+		screen:       initialScreen,
 		width:        100,
 		height:       32,
 		spinner:      sp,
@@ -161,6 +183,9 @@ func NewModel(opts Options) Model {
 }
 
 func (m Model) Init() tea.Cmd {
+	// Always start provider detection immediately in the background so that
+	// even if the first-run install prompt is displayed, providers are ready
+	// the instant the user finishes answering.
 	return tea.Batch(m.spinner.Tick, m.detectProvidersCmd())
 }
 
@@ -178,7 +203,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case detectedMsg:
 		m.populateDetected(msg.statuses)
-		m.screen = ScreenSelectProviders
+		m.detectedReady = true
+		if m.screen == ScreenDetecting {
+			m.screen = ScreenSelectProviders
+		}
 		return m, nil
 
 	case checkEventMsg:
@@ -219,8 +247,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upgradeLogs = nil
 		case "log":
 			m.upgradeLogs = append(m.upgradeLogs, msg.ev.line)
-			if len(m.upgradeLogs) > 12 {
-				m.upgradeLogs = m.upgradeLogs[len(m.upgradeLogs)-12:]
+			if len(m.upgradeLogs) > 40 {
+				m.upgradeLogs = m.upgradeLogs[len(m.upgradeLogs)-40:]
 			}
 		case "done":
 			m.results = append(m.results, msg.ev.result)
@@ -315,6 +343,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.screen {
+	case ScreenInstallPrompt:
+		return m.handleInstallPromptKey(msg)
+
 	case ScreenDetecting, ScreenChecking:
 		if key == "q" {
 			return m, tea.Quit
@@ -334,6 +365,64 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleSummaryKey(msg)
 	}
 
+	return m, nil
+}
+
+func (m Model) handleInstallPromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q":
+		return m, tea.Quit
+	case "up", "k":
+		if m.installCursor > 0 {
+			m.installCursor--
+		}
+	case "down", "j":
+		if m.installCursor < 2 {
+			m.installCursor++
+		}
+	case "y":
+		return m.applyInstallChoice(0)
+	case "n", "esc":
+		return m.applyInstallChoice(1)
+	case "d":
+		return m.applyInstallChoice(2)
+	case "enter", " ":
+		return m.applyInstallChoice(m.installCursor)
+	}
+	return m, nil
+}
+
+func (m Model) applyInstallChoice(choice int) (tea.Model, tea.Cmd) {
+	switch choice {
+	case 0: // Install globally
+		if m.opts.InstallStatus != nil {
+			msg, err := m.opts.OnInstall(*m.opts.InstallStatus)
+			if err != nil {
+				m.statusBanner = "Global install failed: " + err.Error()
+				m.statusIsError = true
+			} else {
+				m.statusBanner = "✓ " + msg
+				m.statusIsError = false
+			}
+		}
+	case 1: // Skip for now
+		m.statusBanner = ""
+		m.statusIsError = false
+	case 2: // Don't ask again
+		if err := m.opts.OnDismiss(); err != nil {
+			m.statusBanner = "Could not save preference: " + err.Error()
+			m.statusIsError = true
+		} else {
+			m.statusBanner = "Won't ask again (you can still run --install-global anytime)."
+			m.statusIsError = false
+		}
+	}
+
+	if m.detectedReady {
+		m.screen = ScreenSelectProviders
+	} else {
+		m.screen = ScreenDetecting
+	}
 	return m, nil
 }
 
@@ -360,6 +449,7 @@ func (m Model) handleProviderSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	visible := m.visibleProviderIndices()
 	m.statusBanner = ""
+	m.statusIsError = false
 
 	switch key {
 	case "q":
@@ -397,6 +487,7 @@ func (m Model) handleProviderSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		selected := m.selectedProviders()
 		if len(selected) == 0 {
 			m.statusBanner = "Select at least one package manager to check."
+			m.statusIsError = true
 			return m, nil
 		}
 		return m.startChecking(selected)
@@ -427,6 +518,7 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	visible := m.visibleUpdateIndices()
 	m.statusBanner = ""
+	m.statusIsError = false
 
 	switch key {
 	case "q":
@@ -493,6 +585,7 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			m.statusBanner = "Select at least one package to upgrade (Space to toggle)."
+			m.statusIsError = true
 			return m, nil
 		}
 		return m.startUpgrading(selected)
@@ -506,6 +599,7 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "r":
 		m.screen = ScreenDetecting
+		m.detectedReady = false
 		m.results = nil
 		m.cleanupMessage = ""
 		m.showSummaryErr = false
