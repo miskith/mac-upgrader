@@ -13,6 +13,7 @@ type Config struct {
 	Exclude     []string
 	Pin         []string
 	GreedyCasks bool
+	BrewUpdate  bool
 	FetchNotes  bool
 	Concurrency int
 }
@@ -21,6 +22,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		GreedyCasks: false,
+		BrewUpdate:  true,
 		FetchNotes:  true,
 		Concurrency: 6,
 	}
@@ -72,6 +74,10 @@ func Parse(input string) Config {
 		case "greedy_casks":
 			if b, err := strconv.ParseBool(val); err == nil {
 				cfg.GreedyCasks = b
+			}
+		case "brew_update":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.BrewUpdate = b
 			}
 		case "fetch_notes":
 			if b, err := strconv.ParseBool(val); err == nil {

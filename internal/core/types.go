@@ -109,11 +109,12 @@ type ProviderStatus struct {
 	Detection Detection
 }
 
-// CheckResult holds the updates (or error) produced by checking one provider.
+// CheckResult holds the updates (or error/warning) produced by checking one provider.
 type CheckResult struct {
 	ProviderID   string        `json:"provider_id"`
 	ProviderName string        `json:"provider_name"`
 	Updates      []Update      `json:"updates"`
+	Warning      string        `json:"warning,omitempty"`
 	Error        string        `json:"error,omitempty"`
 	Duration     time.Duration `json:"duration"`
 }

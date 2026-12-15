@@ -11,6 +11,7 @@ func TestParseConfig(t *testing.T) {
 exclude = ["macos", "gem"]
 pin = ["brew-formula:postgresql@16", "npm:npm"] # pinned
 greedy_casks = true
+brew_update = false
 fetch_notes = false
 concurrency = 8
 `
@@ -21,7 +22,7 @@ concurrency = 8
 	if !reflect.DeepEqual(cfg.Pin, []string{"brew-formula:postgresql@16", "npm:npm"}) {
 		t.Errorf("Pin = %v", cfg.Pin)
 	}
-	if !cfg.GreedyCasks || cfg.FetchNotes || cfg.Concurrency != 8 {
+	if !cfg.GreedyCasks || cfg.BrewUpdate || cfg.FetchNotes || cfg.Concurrency != 8 {
 		t.Errorf("unexpected scalar config: %+v", cfg)
 	}
 }

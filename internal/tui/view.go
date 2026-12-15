@@ -131,8 +131,8 @@ func (m Model) renderHelp(iw int) string {
 		text = "Upgrading selected packages sequentially · ctrl+c abort"
 	case ScreenSummary:
 		text = "↑/↓ select · i inspect output · r rescan · enter/q quit"
-		if m.hasBrewSuccess() && !m.opts.DryRun && m.cleanupMessage == "" {
-			text = "c run brew cleanup · " + text
+		if len(m.cleanupActions()) > 0 && !m.cleanupRunning && m.cleanupMessage == "" {
+			text = "c clear caches · " + text
 		}
 	}
 
@@ -341,8 +341,14 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 
 	if len(m.updates) == 0 {
 		b.WriteString(m.theme.successText.Render("✓ Everything is up to date!"))
+		if len(m.checkWarnings) > 0 {
+			b.WriteString("\n\n")
+			for _, w := range m.checkWarnings {
+				b.WriteString(m.theme.warningText.Render("⚠ "+truncate(w, max(24, iw-2))) + "\n")
+			}
+		}
 		if len(m.checkErrors) > 0 {
-			b.WriteString("\n\n" + m.theme.warningText.Render("Some managers reported errors during scan:") + "\n")
+			b.WriteString("\n" + m.theme.warningText.Render("Some managers reported errors during scan:") + "\n")
 			for _, ce := range m.checkErrors {
 				b.WriteString(fmt.Sprintf("  • %s: %s\n", ce.ProviderName, truncate(ce.Error, max(24, iw-lipgloss.Width(ce.ProviderName)-8))))
 			}
@@ -366,6 +372,9 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 	visible := m.visibleUpdateIndices()
 
 	usedTop := 2 // stats line + blank line
+	if len(m.checkWarnings) > 0 {
+		usedTop += len(m.checkWarnings)
+	}
 	if len(m.checkErrors) > 0 {
 		usedTop++
 	}
@@ -401,6 +410,12 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		stats += fmt.Sprintf(" · showing %d–%d of %d", start+1, end, len(visible))
 	}
 	b.WriteString(m.theme.subtle.Render(stats) + "\n")
+
+	if len(m.checkWarnings) > 0 {
+		for _, w := range m.checkWarnings {
+			b.WriteString(m.theme.warningText.Render("⚠ "+truncate(w, max(24, iw-2))) + "\n")
+		}
+	}
 
 	if len(m.checkErrors) > 0 {
 		names := make([]string, 0, len(m.checkErrors))
@@ -633,8 +648,9 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	banner := m.theme.summaryBanner.Render(bannerText)
 	b.WriteString(banner + "\n\n")
 
+	cleanupActs := m.cleanupActions()
 	used := lipgloss.Height(banner) + 2
-	if m.cleanupRunning || m.cleanupMessage != "" {
+	if m.cleanupRunning || m.cleanupMessage != "" || len(cleanupActs) > 0 {
 		used += 2
 	}
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
@@ -697,13 +713,20 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	}
 
 	if m.cleanupRunning {
-		b.WriteString("\n" + m.spinner.View() + " Running brew cleanup...\n")
+		b.WriteString("\n" + m.spinner.View() + " Clearing old package caches...\n")
 	} else if m.cleanupMessage != "" {
 		style := m.theme.successText
 		if m.cleanupErr {
 			style = m.theme.errorText
 		}
 		b.WriteString("\n" + style.Render(truncate(m.cleanupMessage, iw)) + "\n")
+	} else if len(cleanupActs) > 0 {
+		labels := make([]string, 0, len(cleanupActs))
+		for _, a := range cleanupActs {
+			labels = append(labels, a.Label)
+		}
+		tip := fmt.Sprintf("Tip: Press [c] to clear old package caches (%s)", strings.Join(labels, ", "))
+		b.WriteString("\n" + m.theme.warningText.Render(truncate(tip, iw)) + "\n")
 	}
 
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
@@ -741,10 +764,14 @@ func windowRange(cursor, total, maxRows int) (int, int) {
 	return start, end
 }
 
-// truncate truncates s to at most maxW display cells without splitting multi-byte UTF-8 runes.
+// truncate normalizes line breaks and truncates s to at most maxW display cells
+// without splitting multi-byte UTF-8 runes.
 func truncate(s string, maxW int) string {
 	if maxW <= 0 {
 		return ""
+	}
+	if strings.ContainsAny(s, "\r\n") {
+		s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
 	}
 	if lipgloss.Width(s) <= maxW {
 		return s

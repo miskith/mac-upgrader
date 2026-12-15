@@ -109,6 +109,9 @@ func main() {
 	if greedyCasks {
 		cfg.GreedyCasks = true
 	}
+	if noBrewUpdate {
+		cfg.BrewUpdate = false
+	}
 	if noNotes {
 		cfg.FetchNotes = false
 	}
@@ -138,7 +141,7 @@ func main() {
 
 	checkOpts := core.CheckOptions{
 		GreedyCasks:    cfg.GreedyCasks,
-		SkipBrewUpdate: noBrewUpdate,
+		SkipBrewUpdate: !cfg.BrewUpdate,
 	}
 	notesFetcher := notes.NewFetcher(httpClient, githubToken)
 
@@ -309,7 +312,12 @@ func runCheckOnly(
 
 	var rows []core.Update
 	failed := 0
+	seenWarn := make(map[string]bool)
 	for _, r := range results {
+		if r.Warning != "" && !seenWarn[r.Warning] {
+			seenWarn[r.Warning] = true
+			fmt.Fprintf(os.Stderr, "warning: %s\n", r.Warning)
+		}
 		if r.Error != "" {
 			failed++
 			fmt.Fprintf(os.Stderr, "warning: %s check failed: %s\n", r.ProviderName, r.Error)

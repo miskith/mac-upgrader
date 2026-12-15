@@ -114,9 +114,9 @@ type sudoUpgradeDoneMsg struct {
 }
 
 type cleanupDoneMsg struct {
-	seq    int
-	output string
-	err    error
+	seq     int
+	message string
+	hasErr  bool
 }
 
 // Model is the root Bubble Tea model for mac-upgrader.
@@ -149,6 +149,7 @@ type Model struct {
 	// Update selection & breaking-change inspector
 	updates          []updateItem
 	checkErrors      []core.CheckResult
+	checkWarnings    []string
 	updateCursor     int
 	updateFilterMode bool
 	updateFilter     string
@@ -301,6 +302,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			res.Error = msg.err.Error()
+		} else {
+			res.Output = "(ran interactively via sudo)"
 		}
 		if m.opts.HistoryStore != nil {
 			_ = m.opts.HistoryStore.Record(res)
@@ -313,15 +316,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.cleanupSeq {
 			return m, nil
 		}
-		m.activeCancel = nil
+		m.cancelActive()
 		m.cleanupRunning = false
-		if msg.err != nil {
-			m.cleanupMessage = "brew cleanup failed: " + msg.err.Error()
-			m.cleanupErr = true
-		} else {
-			m.cleanupMessage = "brew cleanup completed successfully"
-			m.cleanupErr = false
-		}
+		m.cleanupMessage = msg.message
+		m.cleanupErr = msg.hasErr
 		return m, nil
 
 	case tea.KeyMsg:
@@ -352,12 +350,18 @@ func (m *Model) populateDetected(statuses []core.ProviderStatus) {
 func (m *Model) finishChecking() {
 	m.updates = nil
 	m.checkErrors = nil
+	m.checkWarnings = nil
 	m.updateCursor = 0
 	m.updateFilter = ""
 	m.updateFilterMode = false
 	m.showInspector = false
 
+	seenWarn := make(map[string]bool)
 	for _, cs := range m.checkStates {
+		if cs.result.Warning != "" && !seenWarn[cs.result.Warning] {
+			seenWarn[cs.result.Warning] = true
+			m.checkWarnings = append(m.checkWarnings, cs.result.Warning)
+		}
 		if cs.result.Error != "" {
 			m.checkErrors = append(m.checkErrors, cs.result)
 			continue
@@ -703,13 +707,14 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.showSummaryErr = !m.showSummaryErr
 	case "c":
-		if m.hasBrewSuccess() && !m.opts.DryRun && !m.cleanupRunning && m.cleanupMessage == "" {
+		actions := m.cleanupActions()
+		if len(actions) > 0 && !m.opts.DryRun && !m.cleanupRunning && m.cleanupMessage == "" {
 			m.cancelActive()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			m.activeCancel = cancel
 			m.cleanupSeq++
 			m.cleanupRunning = true
-			return m, m.runBrewCleanupCmd(ctx, m.cleanupSeq)
+			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, actions)
 		}
 	}
 	return m, nil
@@ -799,13 +804,11 @@ func (m Model) selectedUpdates() []core.Update {
 	return out
 }
 
-func (m Model) hasBrewSuccess() bool {
-	for _, r := range m.results {
-		if r.Success && (r.Update.ProviderID == "brew-formula" || r.Update.ProviderID == "brew-cask") {
-			return true
-		}
+func (m Model) cleanupActions() []provider.CleanupAction {
+	if m.opts.DryRun {
+		return nil
 	}
-	return false
+	return provider.CleanupActions(m.results)
 }
 
 func (m Model) detectProvidersCmd() tea.Cmd {
@@ -1039,14 +1042,37 @@ func waitForUpgradeEvent(ch <-chan upgradeEvent) tea.Cmd {
 	}
 }
 
-func (m Model) runBrewCleanupCmd(ctx context.Context, seq int) tea.Cmd {
+func (m Model) runCacheCleanupCmd(ctx context.Context, seq int, actions []provider.CleanupAction) tea.Cmd {
 	runner := m.opts.Runner
 	return func() tea.Msg {
 		if runner == nil {
-			return cleanupDoneMsg{seq: seq, err: fmt.Errorf("no command runner available")}
+			return cleanupDoneMsg{seq: seq, message: "cache cleanup failed: no command runner available", hasErr: true}
 		}
-		res, err := runner.Run(ctx, "brew", "cleanup")
-		return cleanupDoneMsg{seq: seq, output: res.Stdout, err: err}
+		var okLabels []string
+		var failedLabels []string
+		for _, act := range actions {
+			if ctx.Err() != nil {
+				failedLabels = append(failedLabels, fmt.Sprintf("%s (%v)", act.Label, ctx.Err()))
+				break
+			}
+			if _, err := runner.Run(ctx, act.Command[0], act.Command[1:]...); err != nil {
+				failedLabels = append(failedLabels, fmt.Sprintf("%s (%v)", act.Label, err))
+			} else {
+				okLabels = append(okLabels, act.Label)
+			}
+		}
+		if len(failedLabels) > 0 {
+			msg := "Cache cleanup errors: " + strings.Join(failedLabels, "; ")
+			if len(okLabels) > 0 {
+				msg = "Cleared: " + strings.Join(okLabels, ", ") + " · " + msg
+			}
+			return cleanupDoneMsg{seq: seq, message: msg, hasErr: true}
+		}
+		return cleanupDoneMsg{
+			seq:     seq,
+			message: "✓ Cleared caches: " + strings.Join(okLabels, ", "),
+			hasErr:  false,
+		}
 	}
 }
 

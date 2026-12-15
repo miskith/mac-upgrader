@@ -378,19 +378,21 @@ func TestPNPMYarnCorepackBunScopedPipxGHAndNPMError(t *testing.T) {
 type countingMockRunner struct {
 	*mockRunner
 	brewUpdateCalls int
+	brewUpdateErr   error
+	brewUpdateRes   detect.CmdResult
 }
 
 func (c *countingMockRunner) Run(ctx context.Context, name string, args ...string) (detect.CmdResult, error) {
 	if name == "brew" && len(args) == 1 && args[0] == "update" {
 		c.brewUpdateCalls++
-		return detect.CmdResult{}, nil
+		return c.brewUpdateRes, c.brewUpdateErr
 	}
 	return c.mockRunner.Run(ctx, name, args...)
 }
 
 func TestCheckAllBrewUpdateOnceAndSkipOption(t *testing.T) {
 	base := newMockRunner()
-	base.outputs["brew outdated --formula --json=v2"] = detect.CmdResult{Stdout: `{"formulae":[]}`}
+	base.outputs["brew outdated --formula --json=v2"] = detect.CmdResult{Stdout: `{"formulae":[{"name":"jq","installed_versions":["1.7.0"],"current_version":"1.7.1"}]}`}
 	base.outputs["brew outdated --cask --json=v2"] = detect.CmdResult{Stdout: `{"casks":[]}`}
 	r := &countingMockRunner{mockRunner: base}
 
@@ -400,7 +402,20 @@ func TestCheckAllBrewUpdateOnceAndSkipOption(t *testing.T) {
 		t.Fatalf("expected brew update to run exactly once across formula+cask, got %d", r.brewUpdateCalls)
 	}
 
+	// Failing brew update must still return brew outdated updates and attach a single-line warning.
 	r.brewUpdateCalls = 0
+	r.brewUpdateErr = errors.New("exit status 1")
+	r.brewUpdateRes = detect.CmdResult{Stderr: "fatal: unable to access github.com\nsecond line detail"}
+	res := CheckAll(context.Background(), providers, core.CheckOptions{}, 2, nil)
+	if len(res) != 2 || len(res[0].Updates) != 1 || res[0].Updates[0].Name != "jq" {
+		t.Fatalf("expected outdated formula even when brew update fails, got %+v", res)
+	}
+	if !strings.Contains(res[0].Warning, "unable to access github.com") || strings.Contains(res[0].Warning, "\n") {
+		t.Fatalf("expected single-line warning on brew update failure, got %q", res[0].Warning)
+	}
+
+	r.brewUpdateCalls = 0
+	r.brewUpdateErr = nil
 	CheckAll(context.Background(), providers, core.CheckOptions{SkipBrewUpdate: true}, 2, nil)
 	if r.brewUpdateCalls != 0 {
 		t.Fatalf("expected SkipBrewUpdate=true to skip brew update, got %d", r.brewUpdateCalls)
@@ -445,5 +460,24 @@ func TestPyPISafeVersionSkipsEmptyAndYankedAndHiddenNoOpDetects(t *testing.T) {
 	r.paths["cargo"] = "/Users/miski/.cargo/bin/cargo"
 	if det := NewCargoProvider(r).Detect(context.Background()); det.Available {
 		t.Fatalf("expected bare cargo without rustup or cargo-install-update to be hidden (Available=false)")
+	}
+}
+
+func TestCleanupActionsDeduplicatesAndSkipsFailedOrDryRun(t *testing.T) {
+	results := []core.UpgradeResult{
+		{Update: core.Update{ProviderID: "brew-formula"}, Success: true},
+		{Update: core.Update{ProviderID: "brew-cask"}, Success: true},
+		{Update: core.Update{ProviderID: "uv"}, Success: true},
+		{Update: core.Update{ProviderID: "npm"}, Success: false},
+		{Update: core.Update{ProviderID: "pnpm"}, Success: true, DryRun: true},
+		{Update: core.Update{ProviderID: "composer"}, Success: true},
+	}
+
+	actions := CleanupActions(results)
+	if len(actions) != 3 {
+		t.Fatalf("expected 3 deduplicated cleanup actions (brew, uv, composer), got %+v", actions)
+	}
+	if actions[0].ID != "brew" || actions[1].ID != "uv" || actions[2].ID != "composer" {
+		t.Fatalf("unexpected cleanup action order/IDs: %+v", actions)
 	}
 }

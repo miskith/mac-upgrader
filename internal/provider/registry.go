@@ -159,6 +159,7 @@ func CheckAll(
 
 	// Coordinate a single `brew update` shared across brew-formula and brew-cask.
 	var brewUpdateOnce sync.Once
+	var brewUpdateWarn string
 	var brewRunner detect.Runner
 	for _, p := range providers {
 		switch bp := p.(type) {
@@ -171,15 +172,22 @@ func CheckAll(
 			break
 		}
 	}
-	ensureBrewUpdated := func() {
+	ensureBrewUpdated := func() string {
 		if opts.SkipBrewUpdate || brewRunner == nil {
-			return
+			return ""
 		}
 		brewUpdateOnce.Do(func() {
 			updCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 			defer cancel()
-			_, _ = brewRunner.Run(updCtx, "brew", "update")
+			if res, err := brewRunner.Run(updCtx, "brew", "update"); err != nil {
+				detail := detect.FirstLine(res.Stderr)
+				if detail == "" {
+					detail = err.Error()
+				}
+				brewUpdateWarn = fmt.Sprintf("brew update failed (results may be stale): %s", detail)
+			}
 		})
+		return brewUpdateWarn
 	}
 
 	results := make([]core.CheckResult, len(providers))
@@ -199,8 +207,9 @@ func CheckAll(
 			}
 
 			start := time.Now()
+			warning := ""
 			if prov.ID() == "brew-formula" || prov.ID() == "brew-cask" {
-				ensureBrewUpdated()
+				warning = ensureBrewUpdated()
 			}
 			checkCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
 			defer cancel()
@@ -210,6 +219,7 @@ func CheckAll(
 				ProviderID:   prov.ID(),
 				ProviderName: prov.Name(),
 				Updates:      updates,
+				Warning:      warning,
 				Duration:     time.Since(start),
 			}
 			if err != nil {

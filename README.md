@@ -116,6 +116,9 @@ pin = ["brew-formula:postgresql@16", "npm:npm"]
 # Include auto-updating Homebrew casks
 greedy_casks = false
 
+# Run `brew update` before checking Homebrew formulae/casks
+brew_update = true
+
 # Fetch release notes & breaking-change excerpts for major bumps
 fetch_notes = true
 

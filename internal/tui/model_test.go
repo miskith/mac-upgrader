@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/miskith/mac-upgrader/internal/core"
+	"github.com/miskith/mac-upgrader/internal/detect"
+	"github.com/miskith/mac-upgrader/internal/provider"
 	"github.com/miskith/mac-upgrader/internal/selfinstall"
 )
 
@@ -285,8 +288,8 @@ func TestNeedsSudoUnselectedByDefaultAndMinorInspectorNotes(t *testing.T) {
 	m.upgradeIndex = 0
 	next, _ := m.Update(sudoUpgradeDoneMsg{index: 0, cmdStr: "sudo softwareupdate -i CLT"})
 	m = next.(Model)
-	if m.screen != ScreenSummary || len(m.results) != 1 || !m.results[0].Success {
-		t.Fatalf("expected sudoUpgradeDoneMsg to record success and reach ScreenSummary, got screen=%v results=%+v", m.screen, m.results)
+	if m.screen != ScreenSummary || len(m.results) != 1 || !m.results[0].Success || m.results[0].Output != "(ran interactively via sudo)" {
+		t.Fatalf("expected sudoUpgradeDoneMsg to record success and interactive output, got screen=%v results=%+v", m.screen, m.results)
 	}
 
 	// Verify selectMinor effectiveUpdate does not leak major breaking notes into inspector.
@@ -308,5 +311,60 @@ func TestNeedsSudoUnselectedByDefaultAndMinorInspectorNotes(t *testing.T) {
 	eff := item.effectiveUpdate()
 	if eff.Notes == nil || eff.Notes.HasBreaking || eff.Notes.Source != "GitHub Release v5.9.3" {
 		t.Fatalf("expected selectMinor effectiveUpdate to use safeNotes, got %+v", eff.Notes)
+	}
+}
+
+type stubCleanupRunner struct {
+	failCmd string
+}
+
+func (s *stubCleanupRunner) LookPath(string) (string, error) { return "", errors.New("unused") }
+func (s *stubCleanupRunner) Run(_ context.Context, name string, args ...string) (detect.CmdResult, error) {
+	if name == s.failCmd {
+		return detect.CmdResult{}, errors.New("cleanup boom")
+	}
+	return detect.CmdResult{}, nil
+}
+func (s *stubCleanupRunner) RunStream(context.Context, func(string), string, ...string) error {
+	return nil
+}
+func (s *stubCleanupRunner) EvalSymlinks(p string) (string, error) { return p, nil }
+func (s *stubCleanupRunner) Env(string) string                     { return "" }
+func (s *stubCleanupRunner) ReadFile(string) ([]byte, error)       { return nil, errors.New("unused") }
+
+func TestCacheCleanupPartialFailureAndTimeoutAndWarningDedup(t *testing.T) {
+	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+	m := NewModel(Options{Providers: []core.Provider{p}, Runner: &stubCleanupRunner{failCmd: "uv"}})
+
+	actions := []provider.CleanupAction{
+		{ID: "brew", Label: "brew cleanup", Command: []string{"brew", "cleanup"}},
+		{ID: "uv", Label: "uv cache prune", Command: []string{"uv", "cache", "prune"}},
+	}
+
+	// Partial failure reports hasErr=true with both cleared and failed labels.
+	msg := m.runCacheCleanupCmd(context.Background(), 1, actions)().(cleanupDoneMsg)
+	if !msg.hasErr || !strings.Contains(msg.message, "brew cleanup") || !strings.Contains(msg.message, "uv cache prune") {
+		t.Fatalf("expected partial failure message, got %+v", msg)
+	}
+
+	// Pre-canceled context must report hasErr=true, never silent success.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tmsg := m.runCacheCleanupCmd(canceledCtx, 2, actions)().(cleanupDoneMsg)
+	if !tmsg.hasErr {
+		t.Fatalf("expected canceled cleanup to set hasErr=true, got %+v", tmsg)
+	}
+
+	// Multiline warning deduplication and single-line truncation.
+	m.checkStates = []checkState{
+		{provider: p, done: true, result: core.CheckResult{ProviderID: "brew-formula", Warning: "line1\nline2"}},
+		{provider: p, done: true, result: core.CheckResult{ProviderID: "brew-cask", Warning: "line1\nline2"}},
+	}
+	m.finishChecking()
+	if len(m.checkWarnings) != 1 {
+		t.Fatalf("expected 1 deduplicated warning, got %v", m.checkWarnings)
+	}
+	if strings.Contains(truncate("line1\nline2", 40), "\n") {
+		t.Fatalf("expected truncate to normalize newlines")
 	}
 }
