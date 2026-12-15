@@ -1,0 +1,19 @@
+# Binaries
+/mac-upgrader
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Coverage & profiles
+coverage.txt
+coverage.html
+*.prof
+
+# OS & Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

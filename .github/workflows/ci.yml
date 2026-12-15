@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build universal binaries (arm64 & amd64)
+        run: |
+          GOOS=darwin GOARCH=arm64 go build -o dist/mac-upgrader-darwin-arm64 ./cmd/mac-upgrader
+          GOOS=darwin GOARCH=amd64 go build -o dist/mac-upgrader-darwin-amd64 ./cmd/mac-upgrader
