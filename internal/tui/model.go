@@ -114,9 +114,13 @@ type sudoUpgradeDoneMsg struct {
 }
 
 type cleanupDoneMsg struct {
-	seq     int
-	message string
-	hasErr  bool
+	seq       int
+	pruneDone bool
+	wipeDone  bool
+	pruneErr  bool
+	wipeErr   bool
+	message   string
+	hasErr    bool
 }
 
 // Model is the root Bubble Tea model for mac-upgrader.
@@ -166,15 +170,18 @@ type Model struct {
 	totalDuration time.Duration
 
 	// Summary phase
-	summaryCursor  int
-	showSummaryErr bool
-	cleanupSeq     int
-	cleanupRunning bool
-	cleanupDone    bool
-	cleanupMessage string
-	cleanupErr     bool
-	statusBanner   string
-	statusIsError  bool
+	summaryCursor    int
+	showSummaryErr   bool
+	cleanupSeq       int
+	cleanupRunning   bool
+	cleanupPruneDone bool
+	cleanupWipeDone  bool
+	cleanupPruneErr  bool
+	cleanupWipeErr   bool
+	cleanupMessage   string
+	cleanupErr       bool
+	statusBanner     string
+	statusIsError    bool
 }
 
 // NewModel builds the initial TUI model.
@@ -319,7 +326,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.cancelActive()
 		m.cleanupRunning = false
-		m.cleanupDone = !msg.hasErr
+		if msg.pruneDone {
+			m.cleanupPruneDone = true
+			m.cleanupPruneErr = false
+		} else if msg.pruneErr {
+			m.cleanupPruneErr = true
+		}
+		if msg.wipeDone {
+			m.cleanupWipeDone = true
+			m.cleanupWipeErr = false
+		} else if msg.wipeErr {
+			m.cleanupWipeErr = true
+		}
 		m.cleanupMessage = msg.message
 		m.cleanupErr = msg.hasErr
 		return m, nil
@@ -692,7 +710,10 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.detectedReady = false
 		m.results = nil
 		m.cleanupRunning = false
-		m.cleanupDone = false
+		m.cleanupPruneDone = false
+		m.cleanupWipeDone = false
+		m.cleanupPruneErr = false
+		m.cleanupWipeErr = false
 		m.cleanupMessage = ""
 		m.cleanupErr = false
 		m.statusBanner = ""
@@ -711,26 +732,36 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.showSummaryErr = !m.showSummaryErr
 	case "c":
 		pruneActs, _ := provider.SplitCleanupActions(m.cleanupActions())
-		if len(pruneActs) > 0 && !m.cleanupRunning && !m.cleanupDone {
+		if len(pruneActs) > 0 && !m.cleanupRunning && !m.cleanupPruneDone {
 			m.cancelActive()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			m.activeCancel = cancel
 			m.cleanupSeq++
 			m.cleanupRunning = true
+			m.cleanupPruneErr = false
 			m.cleanupErr = false
-			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, pruneActs)
+			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, pruneActs, true, false)
 		}
 	case "C":
-		allActs := m.cleanupActions()
-		_, wipeActs := provider.SplitCleanupActions(allActs)
-		if len(wipeActs) > 0 && !m.cleanupRunning && !m.cleanupDone {
+		pruneActs, wipeActs := provider.SplitCleanupActions(m.cleanupActions())
+		if len(wipeActs) > 0 && !m.cleanupRunning && !m.cleanupWipeDone {
+			toRun := wipeActs
+			ranPrune := false
+			if len(pruneActs) > 0 && !m.cleanupPruneDone {
+				toRun = append(append([]provider.CleanupAction(nil), pruneActs...), wipeActs...)
+				ranPrune = true
+			}
 			m.cancelActive()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			m.activeCancel = cancel
 			m.cleanupSeq++
 			m.cleanupRunning = true
+			if ranPrune {
+				m.cleanupPruneErr = false
+			}
+			m.cleanupWipeErr = false
 			m.cleanupErr = false
-			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, allActs)
+			return m, m.runCacheCleanupCmd(ctx, m.cleanupSeq, toRun, ranPrune, true)
 		}
 	}
 	return m, nil
@@ -1058,36 +1089,68 @@ func waitForUpgradeEvent(ch <-chan upgradeEvent) tea.Cmd {
 	}
 }
 
-func (m Model) runCacheCleanupCmd(ctx context.Context, seq int, actions []provider.CleanupAction) tea.Cmd {
+func (m Model) runCacheCleanupCmd(ctx context.Context, seq int, actions []provider.CleanupAction, ranPrune, ranWipe bool) tea.Cmd {
 	runner := m.opts.Runner
 	return func() tea.Msg {
 		if runner == nil {
-			return cleanupDoneMsg{seq: seq, message: "cache cleanup failed: no command runner available", hasErr: true}
+			return cleanupDoneMsg{
+				seq:      seq,
+				pruneErr: ranPrune,
+				wipeErr:  ranWipe,
+				message:  "cache cleanup failed: no command runner available",
+				hasErr:   true,
+			}
 		}
 		var okLabels []string
 		var failedLabels []string
-		for _, act := range actions {
+		pruneFailed := false
+		wipeFailed := false
+		for i, act := range actions {
 			if ctx.Err() != nil {
 				failedLabels = append(failedLabels, fmt.Sprintf("%s (%v)", act.Label, ctx.Err()))
+				for _, rem := range actions[i:] {
+					if rem.Mode == provider.CleanupFullWipe {
+						wipeFailed = true
+					} else {
+						pruneFailed = true
+					}
+				}
 				break
 			}
 			if _, err := runner.Run(ctx, act.Command[0], act.Command[1:]...); err != nil {
 				failedLabels = append(failedLabels, fmt.Sprintf("%s (%v)", act.Label, err))
+				if act.Mode == provider.CleanupFullWipe {
+					wipeFailed = true
+				} else {
+					pruneFailed = true
+				}
 			} else {
 				okLabels = append(okLabels, act.Label)
 			}
 		}
+		pruneDone := ranPrune && !pruneFailed
+		wipeDone := ranWipe && !wipeFailed
 		if len(failedLabels) > 0 {
 			msg := "Cache cleanup errors: " + strings.Join(failedLabels, "; ")
 			if len(okLabels) > 0 {
 				msg = "Cleared: " + strings.Join(okLabels, ", ") + " · " + msg
 			}
-			return cleanupDoneMsg{seq: seq, message: msg, hasErr: true}
+			return cleanupDoneMsg{
+				seq:       seq,
+				pruneDone: pruneDone,
+				wipeDone:  wipeDone,
+				pruneErr:  pruneFailed,
+				wipeErr:   wipeFailed,
+				message:   msg,
+				hasErr:    true,
+			}
 		}
 		return cleanupDoneMsg{
-			seq:     seq,
-			message: "✓ Cleared caches: " + strings.Join(okLabels, ", "),
-			hasErr:  false,
+			seq:       seq,
+			pruneDone: pruneDone,
+			wipeDone:  wipeDone,
+			message:   "✓ Cleared caches: " + strings.Join(okLabels, ", "),
+			hasErr:    false,
 		}
 	}
 }

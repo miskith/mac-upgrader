@@ -97,7 +97,8 @@ Flags:
 | `a` | Select / deselect all visible items (full upgrades) |
 | `m` | Select minors/patches only (`[◐]` minor target where available; skips MAJOR jumps) |
 | `/` | Filter list by name or manager |
-| `i` | Toggle Release Notes & Breaking Changes inspector *(Update Selection screen)* |
+| `i` | Toggle Release Notes & Breaking Changes inspector *(Update Selection)* / command output *(Summary)* |
+| `c` / `C` | Prune old caches (`c`) or full cache wipe (`C`) *(Summary screen)* |
 | `Enter` | Confirm selection and proceed |
 | `Esc` / `b` | Clear filter or go back |
 | `q` / `Ctrl+C` | Quit |

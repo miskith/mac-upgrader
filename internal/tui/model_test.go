@@ -316,10 +316,12 @@ func TestNeedsSudoUnselectedByDefaultAndMinorInspectorNotes(t *testing.T) {
 
 type stubCleanupRunner struct {
 	failCmd string
+	calls   []string
 }
 
 func (s *stubCleanupRunner) LookPath(string) (string, error) { return "", errors.New("unused") }
 func (s *stubCleanupRunner) Run(_ context.Context, name string, args ...string) (detect.CmdResult, error) {
+	s.calls = append(s.calls, name+" "+strings.Join(args, " "))
 	if name == s.failCmd {
 		return detect.CmdResult{}, errors.New("cleanup boom")
 	}
@@ -342,7 +344,7 @@ func TestCacheCleanupPartialFailureAndTimeoutAndWarningDedup(t *testing.T) {
 	}
 
 	// Partial failure reports hasErr=true with both cleared and failed labels.
-	msg := m.runCacheCleanupCmd(context.Background(), 1, actions)().(cleanupDoneMsg)
+	msg := m.runCacheCleanupCmd(context.Background(), 1, actions, true, false)().(cleanupDoneMsg)
 	if !msg.hasErr || !strings.Contains(msg.message, "brew cleanup") || !strings.Contains(msg.message, "uv cache prune") {
 		t.Fatalf("expected partial failure message, got %+v", msg)
 	}
@@ -350,7 +352,7 @@ func TestCacheCleanupPartialFailureAndTimeoutAndWarningDedup(t *testing.T) {
 	// Pre-canceled context must report hasErr=true, never silent success.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	tmsg := m.runCacheCleanupCmd(canceledCtx, 2, actions)().(cleanupDoneMsg)
+	tmsg := m.runCacheCleanupCmd(canceledCtx, 2, actions, true, false)().(cleanupDoneMsg)
 	if !tmsg.hasErr {
 		t.Fatalf("expected canceled cleanup to set hasErr=true, got %+v", tmsg)
 	}
@@ -371,30 +373,121 @@ func TestCacheCleanupPartialFailureAndTimeoutAndWarningDedup(t *testing.T) {
 
 func TestSummaryCleanupRetryAndPruneVsFullWipeKeys(t *testing.T) {
 	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
-	m := NewModel(Options{Providers: []core.Provider{p}, Runner: &stubCleanupRunner{}})
+	runner := &stubCleanupRunner{}
+	m := NewModel(Options{Providers: []core.Provider{p}, Runner: runner})
 	m.screen = ScreenSummary
 	m.results = []core.UpgradeResult{
 		{Update: core.Update{ProviderID: "brew-formula", Name: "jq"}, Success: true},
 		{Update: core.Update{ProviderID: "npm", Name: "typescript"}, Success: true},
 	}
 
-	view := m.View()
-	if !strings.Contains(view, "[c] prune old") || !strings.Contains(view, "[C] full wipe") {
-		t.Fatalf("expected both [c] prune and [C] full wipe hints in summary view, got:\n%s", view)
+	// Verify both [c] prune and [C] full wipe + re-downloads warning are visible at 100 and 80 cols.
+	for _, w := range []int{100, 80} {
+		m.width = w
+		view := m.View()
+		if !strings.Contains(view, "[c] prune old") || !strings.Contains(view, "[C] full wipe") || !strings.Contains(view, "re-downloads") {
+			t.Fatalf("width=%d: expected [c], [C], and re-downloads warning in view, got:\n%s", w, view)
+		}
 	}
 
-	// Simulate failed cleanup -> cleanupDone must remain false so user can retry with c or C.
-	m.cleanupSeq = 1
-	next, _ := m.Update(cleanupDoneMsg{seq: 1, message: "Cache cleanup errors: brew", hasErr: true})
+	// Press 'c' -> runs ONLY prune command (brew cleanup), NOT npm cache clean.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	m = next.(Model)
-	if m.cleanupDone || !m.cleanupErr {
-		t.Fatalf("expected cleanupDone=false and cleanupErr=true on failure")
+	if cmd == nil {
+		t.Fatalf("expected cmd for 'c'")
+	}
+	doneMsg := cmd().(cleanupDoneMsg)
+	if len(runner.calls) != 1 || runner.calls[0] != "brew cleanup" {
+		t.Fatalf("expected 'c' to run only brew cleanup, got %v", runner.calls)
+	}
+	next, _ = m.Update(doneMsg)
+	m = next.(Model)
+	if !m.cleanupPruneDone || m.cleanupWipeDone {
+		t.Fatalf("expected cleanupPruneDone=true and cleanupWipeDone=false after 'c'")
+	}
+	// After 'c' succeeds, remaining [C] full wipe tip + re-downloads warning must remain visible.
+	if postPruneView := m.View(); !strings.Contains(postPruneView, "[C] full wipe") || !strings.Contains(postPruneView, "re-downloads") {
+		t.Fatalf("expected remaining [C] full wipe warning to stay visible after 'c' succeeds, got:\n%s", postPruneView)
 	}
 
-	// Retry via 'C' should be allowed and start cleanupRunning again.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	// Pressing 'C' after 'c' succeeded must still work and run ONLY remaining wipe command (npm).
+	runner.calls = nil
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected 'C' to remain available after 'c' succeeded")
+	}
+	wipeMsg := cmd().(cleanupDoneMsg)
+	if len(runner.calls) != 1 || runner.calls[0] != "npm cache clean --force" {
+		t.Fatalf("expected 'C' after prune to run only npm cache clean, got %v", runner.calls)
+	}
+
+	// Simulate failure on wipe -> cleanupWipeDone stays false so user can retry 'C'.
+	wipeMsg.hasErr = true
+	wipeMsg.wipeDone = false
+	wipeMsg.wipeErr = true
+	wipeMsg.message = "Cache cleanup errors: npm cache clean --force (exit status 1)"
+	next, _ = m.Update(wipeMsg)
+	m = next.(Model)
+	if m.cleanupWipeDone || !m.cleanupWipeErr || !m.cleanupErr {
+		t.Fatalf("expected cleanupWipeDone=false and cleanupWipeErr=true on failure")
+	}
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
 	m = next.(Model)
 	if !m.cleanupRunning || cmd == nil {
 		t.Fatalf("expected 'C' retry after failure to start cleanupRunning")
+	}
+
+	// Direct 'C' with partial failure (brew succeeds, npm fails): brew marked done, only npm retried.
+	partialRunner := &stubCleanupRunner{failCmd: "npm"}
+	mPartial := NewModel(Options{Providers: []core.Provider{p}, Runner: partialRunner})
+	mPartial.screen = ScreenSummary
+	mPartial.results = m.results
+	next, cmd = mPartial.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	mPartial = next.(Model)
+	partialMsg := cmd().(cleanupDoneMsg)
+	next, _ = mPartial.Update(partialMsg)
+	mPartial = next.(Model)
+	if !mPartial.cleanupPruneDone || mPartial.cleanupWipeDone || !mPartial.cleanupWipeErr || mPartial.cleanupPruneErr {
+		t.Fatalf("expected pruneDone=true wipeDone=false wipeErr=true pruneErr=false, got %+v", mPartial)
+	}
+	partialRunner.calls = nil
+	next, cmd = mPartial.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	mPartial = next.(Model)
+	_ = cmd()
+	if len(partialRunner.calls) != 1 || partialRunner.calls[0] != "npm cache clean --force" {
+		t.Fatalf("expected retry 'C' to run only failed npm wipe, got %v", partialRunner.calls)
+	}
+
+	// If 'C' fails both tiers and then 'c' succeeds, [C] full wipe + re-downloads warning must reappear.
+	mRecover := NewModel(Options{Providers: []core.Provider{p}, Runner: runner})
+	mRecover.screen = ScreenSummary
+	mRecover.results = m.results
+	mRecover.cleanupPruneErr = true
+	mRecover.cleanupWipeErr = true
+	mRecover.cleanupErr = true
+	mRecover.cleanupMessage = "Cache cleanup errors: both failed"
+	mRecover.cleanupSeq = 1
+	next, _ = mRecover.Update(cleanupDoneMsg{seq: 1, pruneDone: true, message: "✓ Cleared caches: brew cleanup"})
+	mRecover = next.(Model)
+	if v := mRecover.View(); !strings.Contains(v, "[C] full wipe") || !strings.Contains(v, "re-downloads") {
+		t.Fatalf("expected [C] full wipe + re-downloads tip after 'c' recovers from failed 'C', got:\n%s", v)
+	}
+
+	// Empty-tier no-op guards: 'C' no-op for prune-only, 'c' no-op for wipe-only.
+	mOnlyPrune := NewModel(Options{Providers: []core.Provider{p}, Runner: runner})
+	mOnlyPrune.screen = ScreenSummary
+	mOnlyPrune.results = []core.UpgradeResult{{Update: core.Update{ProviderID: "brew-formula", Name: "jq"}, Success: true}}
+	_, cmd = mOnlyPrune.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'C'}})
+	if cmd != nil {
+		t.Fatalf("expected 'C' to be a no-op when no wipe actions exist")
+	}
+
+	mOnlyWipe := NewModel(Options{Providers: []core.Provider{p}, Runner: runner})
+	mOnlyWipe.screen = ScreenSummary
+	mOnlyWipe.results = []core.UpgradeResult{{Update: core.Update{ProviderID: "npm", Name: "typescript"}, Success: true}}
+	_, cmd = mOnlyWipe.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if cmd != nil {
+		t.Fatalf("expected 'c' to be a no-op when no prune actions exist")
 	}
 }

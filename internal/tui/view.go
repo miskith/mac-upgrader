@@ -132,18 +132,18 @@ func (m Model) renderHelp(iw int) string {
 		text = "Upgrading selected packages sequentially · ctrl+c abort"
 	case ScreenSummary:
 		text = "↑/↓ select · i inspect output · r rescan · enter/q quit"
-		if !m.cleanupRunning && !m.cleanupDone {
+		if !m.cleanupRunning {
 			pruneActs, wipeActs := provider.SplitCleanupActions(m.cleanupActions())
 			var prefix []string
-			if len(pruneActs) > 0 {
-				if m.cleanupErr {
+			if len(pruneActs) > 0 && !m.cleanupPruneDone {
+				if m.cleanupPruneErr {
 					prefix = append(prefix, "c retry prune")
 				} else {
 					prefix = append(prefix, "c prune old caches")
 				}
 			}
-			if len(wipeActs) > 0 {
-				if m.cleanupErr {
+			if len(wipeActs) > 0 && !m.cleanupWipeDone {
+				if m.cleanupWipeErr {
 					prefix = append(prefix, "C retry full wipe")
 				} else {
 					prefix = append(prefix, "C full cache wipe")
@@ -667,10 +667,23 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	banner := m.theme.summaryBanner.Render(bannerText)
 	b.WriteString(banner + "\n\n")
 
-	cleanupActs := m.cleanupActions()
+	pruneActs, wipeActs := provider.SplitCleanupActions(m.cleanupActions())
+	tipLines := formatCleanupTipLines(
+		pruneActs,
+		wipeActs,
+		m.cleanupPruneDone || (m.cleanupErr && m.cleanupPruneErr),
+		m.cleanupWipeDone || (m.cleanupErr && m.cleanupWipeErr),
+	)
 	used := lipgloss.Height(banner) + 2
-	if m.cleanupRunning || m.cleanupMessage != "" || len(cleanupActs) > 0 {
+	if m.cleanupRunning {
 		used += 2
+	} else {
+		if m.cleanupMessage != "" {
+			used += 2
+		}
+		if len(tipLines) > 0 {
+			used += len(tipLines) + 1
+		}
 	}
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
 		used += 2
@@ -733,27 +746,34 @@ func (m Model) renderSummary(iw, bodyH int) string {
 
 	if m.cleanupRunning {
 		b.WriteString("\n" + m.spinner.View() + " Cleaning package caches...\n")
-	} else if m.cleanupMessage != "" {
-		style := m.theme.successText
-		if m.cleanupErr {
-			style = m.theme.errorText
+	} else {
+		if m.cleanupMessage != "" {
+			style := m.theme.successText
+			if m.cleanupErr {
+				style = m.theme.errorText
+			}
+			retrySuffix := ""
+			if m.cleanupErr {
+				canRetryPrune := len(pruneActs) > 0 && !m.cleanupPruneDone && m.cleanupPruneErr
+				canRetryWipe := len(wipeActs) > 0 && !m.cleanupWipeDone && m.cleanupWipeErr
+				switch {
+				case canRetryPrune && canRetryWipe:
+					retrySuffix = " (press c or C to retry)"
+				case canRetryPrune:
+					retrySuffix = " (press c to retry)"
+				case canRetryWipe:
+					retrySuffix = " (press C to retry)"
+				}
+			}
+			maxMsgW := max(16, iw-lipgloss.Width(retrySuffix))
+			b.WriteString("\n" + style.Render(truncate(m.cleanupMessage, maxMsgW)+retrySuffix) + "\n")
 		}
-		msg := m.cleanupMessage
-		if m.cleanupErr {
-			pruneActs, wipeActs := provider.SplitCleanupActions(cleanupActs)
-			switch {
-			case len(pruneActs) > 0 && len(wipeActs) > 0:
-				msg += " (press c or C to retry)"
-			case len(pruneActs) > 0:
-				msg += " (press c to retry)"
-			case len(wipeActs) > 0:
-				msg += " (press C to retry)"
+		if len(tipLines) > 0 {
+			b.WriteString("\n")
+			for _, line := range tipLines {
+				b.WriteString(m.theme.warningText.Render(truncate(line, iw)) + "\n")
 			}
 		}
-		b.WriteString("\n" + style.Render(truncate(msg, iw)) + "\n")
-	} else if len(cleanupActs) > 0 {
-		pruneActs, wipeActs := provider.SplitCleanupActions(cleanupActs)
-		b.WriteString("\n" + m.theme.warningText.Render(truncate(formatCleanupTip(pruneActs, wipeActs), iw)) + "\n")
 	}
 
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
@@ -763,24 +783,35 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatCleanupTip(pruneActs, wipeActs []provider.CleanupAction) string {
-	joinIDs := func(acts []provider.CleanupAction) string {
+func formatCleanupTipLines(pruneActs, wipeActs []provider.CleanupAction, pruneDone, wipeDone bool) []string {
+	joinLabels := func(acts []provider.CleanupAction) string {
 		out := make([]string, 0, len(acts))
 		for _, a := range acts {
 			out = append(out, a.Label)
 		}
 		return strings.Join(out, ", ")
 	}
-	switch {
-	case len(pruneActs) > 0 && len(wipeActs) > 0:
-		return fmt.Sprintf("Cache tip: [c] prune old (%s) · [C] full wipe (%s; next install re-downloads)", joinIDs(pruneActs), joinIDs(wipeActs))
-	case len(pruneActs) > 0:
-		return fmt.Sprintf("Cache tip: [c] prune old caches (%s)", joinIDs(pruneActs))
-	case len(wipeActs) > 0:
-		return fmt.Sprintf("Cache tip: [C] wipe full caches (%s; next install re-downloads)", joinIDs(wipeActs))
-	default:
-		return ""
+	joinIDs := func(acts []provider.CleanupAction) string {
+		out := make([]string, 0, len(acts))
+		for _, a := range acts {
+			out = append(out, a.ID)
+		}
+		return strings.Join(out, ", ")
 	}
+	var lines []string
+	showPrune := len(pruneActs) > 0 && !pruneDone
+	showWipe := len(wipeActs) > 0 && !wipeDone
+	if showPrune {
+		lines = append(lines, fmt.Sprintf("Cache: [c] prune old (%s)", joinLabels(pruneActs)))
+	}
+	if showWipe {
+		if showPrune {
+			lines = append(lines, fmt.Sprintf("       [C] full wipe all incl. %s (next install re-downloads)", joinIDs(wipeActs)))
+		} else {
+			lines = append(lines, fmt.Sprintf("Cache: [C] full wipe %s (next install re-downloads)", joinIDs(wipeActs)))
+		}
+	}
+	return lines
 }
 
 func capOutputLines(s string, maxLines, maxWidth int) string {
