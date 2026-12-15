@@ -21,7 +21,6 @@ type fakeProvider struct {
 func (f *fakeProvider) ID() string              { return f.id }
 func (f *fakeProvider) Name() string            { return f.name }
 func (f *fakeProvider) Category() core.Category { return core.CategorySystem }
-func (f *fakeProvider) Description() string     { return "fake" }
 func (f *fakeProvider) Detect(context.Context) core.Detection {
 	return core.Detection{Available: true, Version: "1.0.0"}
 }
@@ -30,12 +29,6 @@ func (f *fakeProvider) CheckUpdates(context.Context, core.CheckOptions) ([]core.
 }
 func (f *fakeProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"fake", "upgrade", upd.Name}
-}
-func (f *fakeProvider) Upgrade(_ context.Context, _ core.Update, onOutput func(string)) error {
-	if onOutput != nil {
-		onOutput("upgraded ok")
-	}
-	return nil
 }
 
 func TestTUIWorkflowTransitions(t *testing.T) {
@@ -180,5 +173,37 @@ func TestFirstRunInstallPromptFlow(t *testing.T) {
 	}
 	if !strings.Contains(m.statusBanner, "mac-updater") {
 		t.Fatalf("expected confirmation banner mentioning mac-updater, got %q", m.statusBanner)
+	}
+}
+
+func TestUTF8TruncateAndFilterBackspace(t *testing.T) {
+	// Multi-byte UTF-8 characters must never be split into invalid UTF-8.
+	got := truncate("Café → résumé 🚀", 8)
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("expected ellipsis suffix, got %q", got)
+	}
+	if w := lipgloss.Width(got); w > 8 {
+		t.Fatalf("expected visual width <= 8, got %d (%q)", w, got)
+	}
+
+	if trimmed := trimLastRune("café"); trimmed != "caf" {
+		t.Fatalf("trimLastRune(\"café\") = %q, want \"caf\"", trimmed)
+	}
+}
+
+func TestCancelActiveContextOnCtrlC(t *testing.T) {
+	p := &fakeProvider{id: "brew-formula", name: "Homebrew Formulae"}
+	m := NewModel(Options{Providers: []core.Provider{p}})
+
+	canceled := false
+	m.activeCancel = func() { canceled = true }
+	m.screen = ScreenUpgrading
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !canceled {
+		t.Fatalf("expected activeCancel to be called on Ctrl+C")
+	}
+	if cmd == nil {
+		t.Fatalf("expected tea.Quit command on Ctrl+C")
 	}
 }

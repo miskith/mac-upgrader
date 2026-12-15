@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"text/tabwriter"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -112,11 +115,17 @@ func main() {
 	}
 
 	only := splitCSV(onlyFlag)
-	exclude := append([]string{}, cfg.Exclude...)
-	exclude = append(exclude, splitCSV(excludeFlag)...)
+	exclude := resolveEffectiveExcludes(only, cfg.Exclude, splitCSV(excludeFlag))
 
 	runner := detect.NewOSRunner()
-	httpClient := provider.DefaultHTTPClient()
+
+	// Resolve GitHub token only when release notes or GitHub-backed providers may use it.
+	githubToken := ""
+	if cfg.FetchNotes || needsGitHubAPI(only, exclude) {
+		githubToken = resolveGitHubToken(runner)
+	}
+
+	httpClient := provider.NewHTTPClient(githubToken)
 	allProviders := provider.DefaultProviders(runner, httpClient)
 	providers := provider.FilterProviders(allProviders, only, exclude)
 
@@ -126,7 +135,6 @@ func main() {
 	}
 
 	checkOpts := core.CheckOptions{GreedyCasks: cfg.GreedyCasks}
-	githubToken := resolveGitHubToken(runner)
 	notesFetcher := notes.NewFetcher(httpClient, githubToken)
 
 	if checkOnly || jsonOut {
@@ -155,6 +163,35 @@ func main() {
 		fmt.Fprintf(os.Stderr, "mac-upgrader error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// resolveEffectiveExcludes lets explicit CLI --only override config.toml exclude,
+// while still honoring an explicit CLI --exclude flag.
+func resolveEffectiveExcludes(only, cfgExclude, cliExclude []string) []string {
+	if len(only) > 0 {
+		return cliExclude
+	}
+	out := make([]string, 0, len(cfgExclude)+len(cliExclude))
+	out = append(out, cfgExclude...)
+	out = append(out, cliExclude...)
+	return out
+}
+
+func needsGitHubAPI(only, exclude []string) bool {
+	if len(only) > 0 {
+		for _, id := range only {
+			switch strings.ToLower(id) {
+			case "bun", "gh":
+				return true
+			}
+		}
+		return false
+	}
+	excluded := make(map[string]bool, len(exclude))
+	for _, id := range exclude {
+		excluded[strings.ToLower(id)] = true
+	}
+	return !excluded["bun"] || !excluded["gh"]
 }
 
 func runListManagers(providers []core.Provider, concurrency int, jsonOut bool) {
@@ -222,9 +259,6 @@ func runCheckOnly(
 	var available []core.Provider
 	for _, s := range statuses {
 		if s.Detection.Available {
-			if s.Provider.ID() == "flutter" && s.Detection.BrewManaged {
-				continue
-			}
 			available = append(available, s.Provider)
 		}
 	}
@@ -232,13 +266,31 @@ func runCheckOnly(
 	results := provider.CheckAll(ctx, available, opts, concurrency, nil)
 	for i := range results {
 		results[i].Updates = provider.FilterPinnedUpdates(results[i].Updates, pins)
-		if fetchNotes && fetcher != nil {
+		sort.Slice(results[i].Updates, func(a, b int) bool {
+			return strings.ToLower(results[i].Updates[a].Name) < strings.ToLower(results[i].Updates[b].Name)
+		})
+	}
+
+	if fetchNotes && fetcher != nil {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, max(1, concurrency))
+		for i := range results {
 			for j := range results[i].Updates {
-				if results[i].Updates[j].Bump == core.BumpMajor {
-					results[i].Updates[j].Notes = fetcher.Fetch(ctx, results[i].Updates[j])
+				if results[i].Updates[j].Bump != core.BumpMajor {
+					continue
 				}
+				wg.Add(1)
+				go func(ri, uj int) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					noteCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					results[ri].Updates[uj].Notes = fetcher.Fetch(noteCtx, results[ri].Updates[uj])
+				}(i, j)
 			}
 		}
+		wg.Wait()
 	}
 
 	if jsonOut {
@@ -248,30 +300,41 @@ func runCheckOnly(
 		return
 	}
 
-	total := 0
-	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "MANAGER\tPACKAGE\tCURRENT\tLATEST\tBUMP\tNOTE")
+	var rows []core.Update
+	failed := 0
 	for _, r := range results {
 		if r.Error != "" {
+			failed++
 			fmt.Fprintf(os.Stderr, "warning: %s check failed: %s\n", r.ProviderName, r.Error)
 			continue
 		}
-		for _, u := range r.Updates {
-			total++
-			note := ""
-			if u.Notes != nil && u.Notes.HasBreaking && len(u.Notes.Breaking) > 0 {
-				note = "BREAKING: " + u.Notes.Breaking[0]
+		rows = append(rows, r.Updates...)
+	}
+
+	if len(rows) == 0 {
+		if failed > 0 {
+			fmt.Fprintf(os.Stderr, "No updates found (%d manager check(s) failed).\n", failed)
+			if failed == len(results) {
+				os.Exit(1)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-				u.ProviderID, u.Name, u.CurrentVersion, u.LatestVersion, strings.ToUpper(string(u.Bump)), note)
+			return
 		}
+		fmt.Println("Everything is up to date.")
+		return
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "MANAGER\tPACKAGE\tCURRENT\tLATEST\tBUMP\tNOTE")
+	for _, u := range rows {
+		note := ""
+		if u.Notes != nil && u.Notes.HasBreaking && len(u.Notes.Breaking) > 0 {
+			note = "BREAKING: " + u.Notes.Breaking[0]
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			u.ProviderID, u.Name, u.CurrentVersion, u.LatestVersion, strings.ToUpper(string(u.Bump)), note)
 	}
 	_ = tw.Flush()
-	if total == 0 {
-		fmt.Println("Everything is up to date.")
-	} else {
-		fmt.Printf("\nFound %d available update(s).\n", total)
-	}
+	fmt.Printf("\nFound %d available update(s).\n", len(rows))
 }
 
 func printHistory(store *history.Store) error {
@@ -308,9 +371,10 @@ func resolveGitHubToken(runner detect.Runner) string {
 			return v
 		}
 	}
-	// Optional fallback to authenticated gh CLI if installed.
 	if _, err := runner.LookPath("gh"); err == nil {
-		if res, err := runner.Run(context.Background(), "gh", "auth", "token"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if res, err := runner.Run(ctx, "gh", "auth", "token"); err == nil {
 			return detect.FirstLine(res.Stdout)
 		}
 	}

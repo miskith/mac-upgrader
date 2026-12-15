@@ -7,12 +7,15 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/miskith/mac-upgrader/internal/core"
 )
+
+const noGitHubRepoMsg = "no GitHub repository found for release notes"
 
 var (
 	githubRepoRe   = regexp.MustCompile(`github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
@@ -48,6 +51,9 @@ func NewFetcher(client *http.Client, githubToken string) *Fetcher {
 
 // ExtractGitHubRepo parses an owner and repository name from any GitHub URL.
 func ExtractGitHubRepo(rawURL string) (owner, repo string, ok bool) {
+	if strings.Contains(strings.ToLower(rawURL), "github.com/sponsors/") {
+		return "", "", false
+	}
 	m := githubRepoRe.FindStringSubmatch(rawURL)
 	if len(m) != 3 {
 		return "", "", false
@@ -62,26 +68,37 @@ func ExtractGitHubRepo(rawURL string) (owner, repo string, ok bool) {
 }
 
 // Fetch returns cached or freshly fetched release notes for an update.
+// Transient network or rate-limit errors are not cached so subsequent attempts can succeed.
 func (f *Fetcher) Fetch(ctx context.Context, upd core.Update) *core.ReleaseNotes {
 	cacheKey := upd.Key() + "@" + upd.LatestVersion
 	if cached, ok := f.cache.Load(cacheKey); ok {
 		return cached.(*core.ReleaseNotes)
 	}
 
-	notes := f.fetchUncached(ctx, upd)
-	f.cache.Store(cacheKey, notes)
+	notes, cacheable := f.fetchUncached(ctx, upd)
+	if cacheable {
+		f.cache.Store(cacheKey, notes)
+	}
 	return notes
 }
 
-func (f *Fetcher) fetchUncached(ctx context.Context, upd core.Update) *core.ReleaseNotes {
-	owner, repo, ok := f.resolveGitHubRepo(ctx, upd)
+func (f *Fetcher) fetchUncached(ctx context.Context, upd core.Update) (*core.ReleaseNotes, bool) {
+	owner, repo, ok, resolveErr := f.resolveGitHubRepo(ctx, upd)
+	if resolveErr != nil {
+		return &core.ReleaseNotes{
+			Source:    "Registry metadata",
+			URL:       upd.Homepage,
+			FetchedAt: time.Now(),
+			Error:     resolveErr.Error(),
+		}, false
+	}
 	if !ok {
 		return &core.ReleaseNotes{
 			Source:    "Registry metadata",
 			URL:       upd.Homepage,
 			FetchedAt: time.Now(),
-			Error:     "no GitHub repository found for release notes",
-		}
+			Error:     noGitHubRepoMsg,
+		}, true
 	}
 
 	releases, err := f.fetchGitHubReleases(ctx, owner, repo)
@@ -91,7 +108,7 @@ func (f *Fetcher) fetchUncached(ctx context.Context, upd core.Update) *core.Rele
 			URL:       fmt.Sprintf("https://github.com/%s/%s/releases", owner, repo),
 			FetchedAt: time.Now(),
 			Error:     err.Error(),
-		}
+		}, false
 	}
 
 	rel, found := matchRelease(releases, upd.LatestVersion)
@@ -101,7 +118,7 @@ func (f *Fetcher) fetchUncached(ctx context.Context, upd core.Update) *core.Rele
 			URL:       fmt.Sprintf("https://github.com/%s/%s/releases", owner, repo),
 			FetchedAt: time.Now(),
 			Error:     "matching release notes not published on GitHub",
-		}
+		}, true
 	}
 
 	summary, breaking := ParseReleaseBody(rel.Body)
@@ -112,69 +129,77 @@ func (f *Fetcher) fetchUncached(ctx context.Context, upd core.Update) *core.Rele
 		Breaking:    breaking,
 		HasBreaking: len(breaking) > 0,
 		FetchedAt:   time.Now(),
-	}
+	}, true
 }
 
-func (f *Fetcher) resolveGitHubRepo(ctx context.Context, upd core.Update) (string, string, bool) {
+func (f *Fetcher) resolveGitHubRepo(ctx context.Context, upd core.Update) (string, string, bool, error) {
 	if o, r, ok := ExtractGitHubRepo(upd.RepoURL); ok {
-		return o, r, true
+		return o, r, true, nil
 	}
 	if o, r, ok := ExtractGitHubRepo(upd.Homepage); ok {
-		return o, r, true
+		return o, r, true, nil
 	}
 
 	switch upd.ProviderID {
 	case "npm", "pnpm", "yarn", "bun":
-		if repoURL := f.lookupNPMRepo(ctx, upd.Name); repoURL != "" {
-			if o, r, ok := ExtractGitHubRepo(repoURL); ok {
-				return o, r, true
-			}
+		repoURL, err := f.lookupNPMRepo(ctx, upd.Name)
+		if err != nil {
+			return "", "", false, err
+		}
+		if o, r, ok := ExtractGitHubRepo(repoURL); ok {
+			return o, r, true, nil
 		}
 	case "gem":
-		if repoURL := f.lookupGemRepo(ctx, upd.Name); repoURL != "" {
-			if o, r, ok := ExtractGitHubRepo(repoURL); ok {
-				return o, r, true
-			}
+		repoURL, err := f.lookupGemRepo(ctx, upd.Name)
+		if err != nil {
+			return "", "", false, err
+		}
+		if o, r, ok := ExtractGitHubRepo(repoURL); ok {
+			return o, r, true, nil
 		}
 	}
-	return "", "", false
+	return "", "", false, nil
 }
 
-func (f *Fetcher) lookupNPMRepo(ctx context.Context, pkg string) string {
-	u := f.npmBaseURL + "/" + url.PathEscape(pkg) + "/latest"
+func (f *Fetcher) lookupNPMRepo(ctx context.Context, pkg string) (string, error) {
+	// The npm registry does not support `/latest` for scoped packages (@scope/pkg).
+	u := f.npmBaseURL + "/" + url.PathEscape(pkg)
+	if !strings.HasPrefix(pkg, "@") {
+		u += "/latest"
+	}
 	var body struct {
 		Homepage   string `json:"homepage"`
 		Repository any    `json:"repository"`
 	}
 	if err := f.getJSON(ctx, u, &body, false); err != nil {
-		return ""
+		return "", err
 	}
 	switch v := body.Repository.(type) {
 	case string:
 		if strings.Contains(v, "github.com") {
-			return v
+			return v, nil
 		}
 	case map[string]any:
 		if raw, ok := v["url"].(string); ok && strings.Contains(raw, "github.com") {
-			return raw
+			return raw, nil
 		}
 	}
-	return body.Homepage
+	return body.Homepage, nil
 }
 
-func (f *Fetcher) lookupGemRepo(ctx context.Context, gem string) string {
+func (f *Fetcher) lookupGemRepo(ctx context.Context, gem string) (string, error) {
 	u := f.gemBaseURL + "/api/v1/gems/" + url.PathEscape(gem) + ".json"
 	var body struct {
 		SourceCodeURI string `json:"source_code_uri"`
 		HomepageURI   string `json:"homepage_uri"`
 	}
 	if err := f.getJSON(ctx, u, &body, false); err != nil {
-		return ""
+		return "", err
 	}
 	if strings.Contains(body.SourceCodeURI, "github.com") {
-		return body.SourceCodeURI
+		return body.SourceCodeURI, nil
 	}
-	return body.HomepageURI
+	return body.HomepageURI, nil
 }
 
 type githubRelease struct {
@@ -195,15 +220,19 @@ func (f *Fetcher) fetchGitHubReleases(ctx context.Context, owner, repo string) (
 	return releases, nil
 }
 
-func (f *Fetcher) getJSON(ctx context.Context, rawURL string, dst any, githubAuth bool) error {
+func (f *Fetcher) getJSON(ctx context.Context, rawURL string, dst any, isGitHub bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "mac-upgrader/1.0 (+https://github.com/miskith/mac-upgrader)")
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if githubAuth && f.githubToken != "" {
-		req.Header.Set("Authorization", "Bearer "+f.githubToken)
+	if isGitHub {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if f.githubToken != "" {
+			req.Header.Set("Authorization", "Bearer "+f.githubToken)
+		}
+	} else {
+		req.Header.Set("Accept", "application/json")
 	}
 
 	resp, err := f.client.Do(req)
@@ -212,7 +241,7 @@ func (f *Fetcher) getJSON(ctx context.Context, rawURL string, dst any, githubAut
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+	if isGitHub && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) {
 		return fmt.Errorf("GitHub API rate limit reached (set GITHUB_TOKEN to increase limits)")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -221,8 +250,17 @@ func (f *Fetcher) getJSON(ctx context.Context, rawURL string, dst any, githubAut
 	return json.NewDecoder(resp.Body).Decode(dst)
 }
 
+func normalizeReleaseVersion(raw string) string {
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "v"))
+	// Strip Homebrew cask build tags (2.0.0,4567 / 2.0.0:4567), build metadata (+...), and formula revisions (_1).
+	if idx := strings.IndexAny(s, ",:+_"); idx >= 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
 func matchRelease(releases []githubRelease, latestVersion string) (githubRelease, bool) {
-	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(latestVersion), "v"))
+	norm := normalizeReleaseVersion(latestVersion)
 	if norm == "" {
 		return githubRelease{}, false
 	}
@@ -282,7 +320,7 @@ func ParseReleaseBody(body string) (summary []string, breaking []string) {
 			continue
 		}
 
-		// Skip noise lines (full changelog links, checksums, horizontal rules).
+		// Skip noise lines (full changelog links, horizontal rules).
 		lower := strings.ToLower(line)
 		if strings.HasPrefix(lower, "full changelog") ||
 			strings.HasPrefix(lower, "**full changelog**") ||
@@ -293,21 +331,19 @@ func ParseReleaseBody(body string) (summary []string, breaking []string) {
 
 		isBullet := strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "• ")
 		cleaned := cleanMarkdownLine(line)
-		if len(cleaned) < 8 {
+		if len([]rune(cleaned)) < 8 {
 			continue
 		}
-		if len(cleaned) > maxLineLen {
-			cleaned = cleaned[:maxLineLen-1] + "…"
-		}
+		cleaned = truncateRunes(cleaned, maxLineLen)
 
 		if inBreakingSection || breakingWordRe.MatchString(cleaned) {
-			if len(breaking) < maxBreaking && !containsString(breaking, cleaned) {
+			if len(breaking) < maxBreaking && !slices.Contains(breaking, cleaned) {
 				breaking = append(breaking, cleaned)
 			}
 			continue
 		}
 
-		if isBullet && len(summary) < maxSummary && !containsString(summary, cleaned) {
+		if isBullet && len(summary) < maxSummary && !slices.Contains(summary, cleaned) {
 			summary = append(summary, cleaned)
 		}
 	}
@@ -320,17 +356,22 @@ func ParseReleaseBody(body string) (summary []string, breaking []string) {
 				continue
 			}
 			cleaned := cleanMarkdownLine(line)
-			if len(cleaned) >= 12 {
-				if len(cleaned) > maxLineLen {
-					cleaned = cleaned[:maxLineLen-1] + "…"
-				}
-				summary = append(summary, cleaned)
+			if len([]rune(cleaned)) >= 12 {
+				summary = append(summary, truncateRunes(cleaned, maxLineLen))
 				break
 			}
 		}
 	}
 
 	return summary, breaking
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func cleanMarkdownLine(s string) string {
@@ -342,13 +383,4 @@ func cleanMarkdownLine(s string) string {
 	s = strings.ReplaceAll(s, "`", "")
 	s = whitespaceRe.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
-}
-
-func containsString(list []string, target string) bool {
-	for _, s := range list {
-		if s == target {
-			return true
-		}
-	}
-	return false
 }

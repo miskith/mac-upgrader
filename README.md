@@ -42,7 +42,7 @@ Built as a single static Go binary powered by [Bubble Tea](https://github.com/ch
 
 ## Installation
 
-### From Source (Go 1.22+)
+### From Source (Go 1.24+)
 
 ```bash
 git clone https://github.com/miskith/mac-upgrader.git
@@ -73,6 +73,8 @@ mac-upgrader [flags]
 Flags:
   --only string       Comma-separated list of manager IDs to include (e.g. brew-formula,uv,npm)
   --exclude string    Comma-separated list of manager IDs to skip
+  --config string     Path to config.toml (default ~/.config/mac-upgrader/config.toml)
+  --concurrency int   Maximum concurrent update checks (default from config or 6)
   --check-only        Check for updates and print a summary table without launching upgrades
   --dry-run           Show upgrade commands without executing them
   --json              Output check results as JSON (implies --check-only)

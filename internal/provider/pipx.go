@@ -26,9 +26,6 @@ func NewPipxProvider(runner detect.Runner, client *http.Client) *PipxProvider {
 func (p *PipxProvider) ID() string              { return "pipx" }
 func (p *PipxProvider) Name() string            { return "pipx" }
 func (p *PipxProvider) Category() core.Category { return core.CategoryPython }
-func (p *PipxProvider) Description() string {
-	return "Isolated Python CLI applications installed via pipx"
-}
 
 func (p *PipxProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("pipx")
@@ -47,7 +44,7 @@ func (p *PipxProvider) Detect(ctx context.Context) core.Detection {
 func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "pipx", "list", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("pipx list failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("pipx list", res, err)
 	}
 	if strings.TrimSpace(res.Stdout) == "" {
 		return nil, nil
@@ -68,6 +65,7 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 	}
 
 	var updates []core.Update
+	var firstErr error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
@@ -88,13 +86,24 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			defer func() { <-sem }()
 
 			latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, name)
-			if err != nil || latest == "" {
+			if err != nil {
+				if !isNotFoundErr(err) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+				return
+			}
+			if latest == "" {
 				return
 			}
 			curV, ok1 := semver.Parse(current)
 			latV, ok2 := semver.Parse(latest)
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
-				u := core.Update{
+				mu.Lock()
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           name,
@@ -103,23 +112,18 @@ func (p *PipxProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 					Bump:           semver.ClassifyBump(current, latest),
 					Homepage:       homepage,
 					RepoURL:        repo,
-				}
-				u.Command = p.UpgradeCommand(u)
-				mu.Lock()
-				updates = append(updates, u)
+				})
 				mu.Unlock()
 			}
 		}(pkgName, cur)
 	}
 	wg.Wait()
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
 }
 
 func (p *PipxProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"pipx", "upgrade", upd.Name}
-}
-
-func (p *PipxProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

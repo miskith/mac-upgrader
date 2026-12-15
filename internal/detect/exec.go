@@ -11,7 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
+
+const maxStreamLineBytes = 16 * 1024
 
 // CmdResult holds the captured output and exit status of an executed command.
 type CmdResult struct {
@@ -57,6 +61,7 @@ func (r *OSRunner) ReadFile(path string) ([]byte, error) {
 
 func (r *OSRunner) Run(ctx context.Context, name string, args ...string) (CmdResult, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	cmd.Env = nonInteractiveEnv()
 
 	var stdout, stderr bytes.Buffer
@@ -82,6 +87,7 @@ func (r *OSRunner) Run(ctx context.Context, name string, args ...string) (CmdRes
 
 func (r *OSRunner) RunStream(ctx context.Context, onLine func(string), name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	cmd.Env = nonInteractiveEnv()
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -108,22 +114,56 @@ func (r *OSRunner) RunStream(ctx context.Context, onLine func(string), name stri
 	}
 
 	var wg sync.WaitGroup
-	scanPipe := func(pipe io.Reader) {
-		defer wg.Done()
-		scanner := bufio.NewScanner(pipe)
-		buf := make([]byte, 0, 64*1024)
-		scanner.Buffer(buf, 512*1024)
-		for scanner.Scan() {
-			emit(scanner.Text())
-		}
-	}
-
 	wg.Add(2)
-	go scanPipe(stdoutPipe)
-	go scanPipe(stderrPipe)
+	go func() {
+		defer wg.Done()
+		drainLines(stdoutPipe, emit)
+	}()
+	go func() {
+		defer wg.Done()
+		drainLines(stderrPipe, emit)
+	}()
 
 	wg.Wait()
 	return cmd.Wait()
+}
+
+// drainLines reads r completely to EOF, splitting on '\n' or '\r' and capping
+// individual emitted lines so arbitrarily long progress bars never deadlock the pipe.
+func drainLines(r io.Reader, emit func(string)) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	var line []byte
+	for {
+		b, err := br.ReadByte()
+		if err == nil {
+			if b == '\n' || b == '\r' {
+				if len(line) > 0 {
+					emit(string(line))
+					line = line[:0]
+				}
+				continue
+			}
+			if len(line) < maxStreamLineBytes {
+				line = append(line, b)
+			}
+			continue
+		}
+		if len(line) > 0 {
+			emit(string(line))
+		}
+		return
+	}
+}
+
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
 }
 
 func nonInteractiveEnv() []string {
@@ -154,10 +194,12 @@ func IsBrewManaged(runner Runner, binPath string) bool {
 		"/usr/local/Homebrew/",
 	}
 	if brewPrefix := strings.TrimSpace(runner.Env("HOMEBREW_PREFIX")); brewPrefix != "" {
-		if !strings.HasSuffix(brewPrefix, "/") {
-			brewPrefix += "/"
+		cleanPrefix := filepath.Clean(brewPrefix)
+		// On Intel Macs HOMEBREW_PREFIX is /usr/local, which also holds non-Homebrew
+		// binaries in /usr/local/bin; its Cellar/Caskroom/Homebrew subdirs are already listed.
+		if cleanPrefix != "/usr/local" {
+			prefixes = append(prefixes, cleanPrefix+"/")
 		}
-		prefixes = append(prefixes, brewPrefix)
 	}
 
 	for _, c := range candidates {

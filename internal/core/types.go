@@ -109,9 +109,7 @@ type Provider interface {
 	ID() string
 	Name() string
 	Category() Category
-	Description() string
 	Detect(ctx context.Context) Detection
 	CheckUpdates(ctx context.Context, opts CheckOptions) ([]Update, error)
 	UpgradeCommand(upd Update) []string
-	Upgrade(ctx context.Context, upd Update, onOutput func(line string)) error
 }

@@ -54,16 +54,20 @@ func defaultConfig() Config {
 		execPath = resolved
 	}
 	home, _ := os.UserHomeDir()
-	stateDir := strings.TrimSpace(os.Getenv("XDG_STATE_HOME"))
-	if stateDir == "" && home != "" {
-		stateDir = filepath.Join(home, ".local", "state")
+	stateRoot := strings.TrimSpace(os.Getenv("XDG_STATE_HOME"))
+	if stateRoot == "" && home != "" {
+		stateRoot = filepath.Join(home, ".local", "state")
+	}
+	stateDir := ""
+	if stateRoot != "" {
+		stateDir = filepath.Join(stateRoot, "mac-upgrader")
 	}
 	return Config{
 		ExecPath: execPath,
 		HomeDir:  home,
 		PathEnv:  os.Getenv("PATH"),
 		ShellEnv: os.Getenv("SHELL"),
-		StateDir: filepath.Join(stateDir, "mac-upgrader"),
+		StateDir: stateDir,
 		LookPath: exec.LookPath,
 		TempDir:  os.TempDir(),
 	}
@@ -103,6 +107,9 @@ func CheckWithConfig(cfg Config) Status {
 			st.Installed = true
 			st.InstalledCommand = cmdName
 			st.InstalledPath = found
+			if info, statErr := os.Lstat(found); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				st.Method = MethodSymlink
+			}
 			return st
 		}
 		if cmdName == PrimaryCommandName {
@@ -116,6 +123,7 @@ func CheckWithConfig(cfg Config) Status {
 			st.Installed = true
 			st.InstalledCommand = cmdName
 			st.InstalledPath = rc
+			st.Method = MethodAlias
 			return st
 		}
 	}
@@ -124,7 +132,6 @@ func CheckWithConfig(cfg Config) Status {
 	if primaryConflict != "" {
 		st.CollisionNote = fmt.Sprintf("%s already exists at %s; offering %s instead", PrimaryCommandName, primaryConflict, FallbackCommandName)
 		st.SuggestedName = FallbackCommandName
-		// If fallback also collides with another unrelated program, don't overwrite it.
 		if fallbackPath, err := cfg.LookPath(FallbackCommandName); err == nil && fallbackPath != "" && !sameExecutable(fallbackPath, cfg.ExecPath) {
 			st.CollisionNote = fmt.Sprintf("both %s and %s already exist on PATH", PrimaryCommandName, FallbackCommandName)
 			st.SuggestedName = ""
@@ -136,9 +143,9 @@ func CheckWithConfig(cfg Config) Status {
 	if binDir := chooseWritablePathDir(cfg.PathEnv, cfg.HomeDir); binDir != "" {
 		st.Method = MethodSymlink
 		st.TargetPath = filepath.Join(binDir, st.SuggestedName)
-	} else {
+	} else if rc := preferredRCFile(cfg.HomeDir, cfg.ShellEnv); rc != "" {
 		st.Method = MethodAlias
-		st.TargetPath = preferredRCFile(cfg.HomeDir, cfg.ShellEnv)
+		st.TargetPath = rc
 	}
 
 	return st
@@ -166,7 +173,6 @@ func Install(st Status) (string, error) {
 		if err := os.MkdirAll(filepath.Dir(st.TargetPath), 0o755); err != nil {
 			return "", fmt.Errorf("create target directory: %w", err)
 		}
-		// Never clobber an existing unrelated file.
 		if info, err := os.Lstat(st.TargetPath); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 && sameExecutable(st.TargetPath, st.ExecPath) {
 				return fmt.Sprintf("Already linked at %s", st.TargetPath), nil
@@ -179,7 +185,7 @@ func Install(st Status) (string, error) {
 		return fmt.Sprintf("Installed `%s` → %s (ready to use immediately)", st.SuggestedName, st.TargetPath), nil
 
 	case MethodAlias:
-		aliasLine := fmt.Sprintf("alias %s='%s' %s\n", st.SuggestedName, strings.ReplaceAll(st.ExecPath, "'", `'\''`), aliasMarker)
+		aliasLine := fmt.Sprintf("alias %s='%s' %s\n", st.SuggestedName, escapeSingleQuotes(st.ExecPath), aliasMarker)
 		f, err := os.OpenFile(st.TargetPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			return "", fmt.Errorf("update %s: %w", st.TargetPath, err)
@@ -207,23 +213,31 @@ func UninstallWithConfig(cfg Config) (string, error) {
 		return "No global installation found.", nil
 	}
 
-	info, err := os.Lstat(st.InstalledPath)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+	if st.Method == MethodSymlink {
 		if err := os.Remove(st.InstalledPath); err != nil {
 			return "", fmt.Errorf("remove symlink %s: %w", st.InstalledPath, err)
 		}
 		return fmt.Sprintf("Removed global symlink %s", st.InstalledPath), nil
 	}
+	if st.Method != MethodAlias {
+		return "", fmt.Errorf("%s is not a mac-upgrader managed symlink or alias", st.InstalledPath)
+	}
 
-	// Otherwise check if it was an alias line in an rc file.
+	info, err := os.Lstat(st.InstalledPath)
+	perm := os.FileMode(0o644)
+	if err == nil && info != nil {
+		perm = info.Mode().Perm()
+	}
+
 	data, err := os.ReadFile(st.InstalledPath)
 	if err != nil {
 		return "", err
 	}
+	escaped := escapeSingleQuotes(cfg.ExecPath)
 	var kept []string
 	removed := false
 	for _, line := range strings.Split(string(data), "\n") {
-		if strings.Contains(line, aliasMarker) && strings.Contains(line, cfg.ExecPath) {
+		if strings.Contains(line, aliasMarker) && (strings.Contains(line, escaped) || strings.Contains(line, cfg.ExecPath)) {
 			removed = true
 			continue
 		}
@@ -232,7 +246,7 @@ func UninstallWithConfig(cfg Config) (string, error) {
 	if !removed {
 		return "", fmt.Errorf("%s is not a mac-upgrader managed symlink or alias", st.InstalledPath)
 	}
-	if err := os.WriteFile(st.InstalledPath, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+	if err := os.WriteFile(st.InstalledPath, []byte(strings.Join(kept, "\n")), perm); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Removed alias from %s", st.InstalledPath), nil
@@ -252,6 +266,10 @@ func DismissWithConfig(cfg Config) error {
 		return err
 	}
 	return os.WriteFile(dismissFilePath(cfg.StateDir), []byte("dismissed\n"), 0o644)
+}
+
+func escapeSingleQuotes(s string) string {
+	return strings.ReplaceAll(s, "'", `'\''`)
 }
 
 func dismissFilePath(stateDir string) string {
@@ -338,6 +356,9 @@ func isDirWritable(dir string) bool {
 }
 
 func preferredRCFile(homeDir, shellEnv string) string {
+	if homeDir == "" {
+		return ""
+	}
 	if strings.Contains(strings.ToLower(shellEnv), "bash") {
 		return filepath.Join(homeDir, ".bashrc")
 	}
@@ -363,13 +384,14 @@ func findExistingAlias(rcPath, execPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	escaped := escapeSingleQuotes(execPath)
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, "alias ") {
 			continue
 		}
 		for _, cmd := range []string{PrimaryCommandName, FallbackCommandName} {
-			if strings.HasPrefix(trimmed, "alias "+cmd+"=") && strings.Contains(trimmed, execPath) {
+			if strings.HasPrefix(trimmed, "alias "+cmd+"=") && (strings.Contains(trimmed, escaped) || strings.Contains(trimmed, execPath)) {
 				return cmd, true
 			}
 		}

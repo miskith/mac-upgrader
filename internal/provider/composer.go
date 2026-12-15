@@ -23,7 +23,6 @@ func NewComposerProvider(runner detect.Runner) *ComposerProvider {
 func (p *ComposerProvider) ID() string              { return "composer" }
 func (p *ComposerProvider) Name() string            { return "Composer (global)" }
 func (p *ComposerProvider) Category() core.Category { return core.CategoryLanguage }
-func (p *ComposerProvider) Description() string     { return "Globally installed PHP Composer packages" }
 
 func (p *ComposerProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("composer")
@@ -41,7 +40,6 @@ func (p *ComposerProvider) Detect(ctx context.Context) core.Detection {
 }
 
 func parseComposerVersion(out string) string {
-	// e.g. "Composer version 2.11.4 2026-12-09 16:36:26"
 	for _, field := range strings.Fields(detect.FirstLine(out)) {
 		if _, ok := semver.Parse(field); ok && strings.Contains(field, ".") {
 			return field
@@ -54,15 +52,17 @@ func (p *ComposerProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions
 	res, err := p.runner.Run(ctx, "composer", "global", "outdated", "--direct", "--format=json")
 	stdout := strings.TrimSpace(res.Stdout)
 	if stdout == "" {
-		if err != nil && res.ExitCode != 1 {
-			return nil, fmt.Errorf("composer global outdated failed: %s", strings.TrimSpace(res.Stderr))
+		if err != nil {
+			return nil, formatCmdErr("composer global outdated", res, err)
 		}
 		return nil, nil
 	}
 
-	// Composer may print "Changed current directory to ..." before JSON on stdout or stderr.
 	jsonStart := strings.IndexByte(stdout, '{')
 	if jsonStart < 0 {
+		if err != nil {
+			return nil, formatCmdErr("composer global outdated", res, err)
+		}
 		return nil, nil
 	}
 	stdout = stdout[jsonStart:]
@@ -93,7 +93,7 @@ func (p *ComposerProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions
 		} else if strings.Contains(pkg.Homepage, "github.com/") {
 			repo = pkg.Homepage
 		}
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           pkg.Name,
@@ -102,9 +102,7 @@ func (p *ComposerProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions
 			Bump:           semver.ClassifyBump(cur, lat),
 			Homepage:       pkg.Homepage,
 			RepoURL:        repo,
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
@@ -114,9 +112,4 @@ func (p *ComposerProvider) UpgradeCommand(upd core.Update) []string {
 		return []string{"composer", "global", "require", upd.Name}
 	}
 	return []string{"composer", "global", "update", upd.Name}
-}
-
-func (p *ComposerProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

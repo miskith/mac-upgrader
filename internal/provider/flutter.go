@@ -27,7 +27,6 @@ func NewFlutterProvider(runner detect.Runner, client *http.Client) *FlutterProvi
 func (p *FlutterProvider) ID() string              { return "flutter" }
 func (p *FlutterProvider) Name() string            { return "Flutter SDK" }
 func (p *FlutterProvider) Category() core.Category { return core.CategoryMobile }
-func (p *FlutterProvider) Description() string     { return "Flutter SDK channel version" }
 
 func (p *FlutterProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("flutter")
@@ -56,7 +55,6 @@ func (p *FlutterProvider) Detect(ctx context.Context) core.Detection {
 }
 
 func (p *FlutterProvider) readFlutterVersion(ctx context.Context, binPath string) (version, channel string) {
-	// Fast, side-effect-free read of flutter.version.json relative to the resolved binary.
 	resolved := binPath
 	if r, err := p.runner.EvalSymlinks(binPath); err == nil && r != "" {
 		resolved = r
@@ -76,7 +74,6 @@ func (p *FlutterProvider) readFlutterVersion(ctx context.Context, binPath string
 			return v, "stable"
 		}
 	}
-	// Fallback to running flutter --version --machine.
 	res, err := p.runner.Run(ctx, "flutter", "--version", "--machine")
 	if err == nil {
 		var fv struct {
@@ -91,12 +88,14 @@ func (p *FlutterProvider) readFlutterVersion(ctx context.Context, binPath string
 }
 
 func (p *FlutterProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
-	det := p.Detect(ctx)
-	if !det.Available || det.BrewManaged || det.Version == "" {
+	path, err := p.runner.LookPath("flutter")
+	if err != nil || detect.IsBrewManaged(p.runner, path) {
 		return nil, nil
 	}
-
-	_, channel := p.readFlutterVersion(ctx, det.BinaryPath)
+	ver, channel := p.readFlutterVersion(ctx, path)
+	if ver == "" {
+		return nil, nil
+	}
 	if channel == "" {
 		channel = "stable"
 	}
@@ -126,34 +125,27 @@ func (p *FlutterProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions)
 		return nil, nil
 	}
 
-	curV, ok1 := semver.Parse(det.Version)
+	curV, ok1 := semver.Parse(ver)
 	latV, ok2 := semver.Parse(latest)
 	if !ok1 || !ok2 || semver.Compare(latV, curV) <= 0 {
 		return nil, nil
 	}
 
-	u := core.Update{
+	return []core.Update{{
 		ProviderID:     p.ID(),
 		ProviderName:   p.Name(),
 		Name:           "flutter (" + channel + ")",
 		TargetID:       "flutter",
-		CurrentVersion: det.Version,
+		CurrentVersion: ver,
 		LatestVersion:  latest,
-		Bump:           semver.ClassifyBump(det.Version, latest),
+		Bump:           semver.ClassifyBump(ver, latest),
 		Homepage:       "https://flutter.dev",
 		RepoURL:        "https://github.com/flutter/flutter",
-	}
-	u.Command = p.UpgradeCommand(u)
-	return []core.Update{u}, nil
+	}}, nil
 }
 
 func (p *FlutterProvider) UpgradeCommand(_ core.Update) []string {
 	return []string{"flutter", "upgrade"}
-}
-
-func (p *FlutterProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 // DartProvider manages globally activated Dart pub packages.
@@ -169,7 +161,6 @@ func NewDartProvider(runner detect.Runner, client *http.Client) *DartProvider {
 func (p *DartProvider) ID() string              { return "dart" }
 func (p *DartProvider) Name() string            { return "Dart Pub (global)" }
 func (p *DartProvider) Category() core.Category { return core.CategoryMobile }
-func (p *DartProvider) Description() string     { return "Globally activated Dart pub packages" }
 
 func (p *DartProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("dart")
@@ -186,7 +177,6 @@ func (p *DartProvider) Detect(ctx context.Context) core.Detection {
 }
 
 func (p *DartProvider) readDartVersion(ctx context.Context, binPath string) string {
-	// Fast, side-effect-free lookup when dart is bundled with Flutter or Dart SDK.
 	resolved := binPath
 	if r, err := p.runner.EvalSymlinks(binPath); err == nil && r != "" {
 		resolved = r
@@ -207,7 +197,6 @@ func (p *DartProvider) readDartVersion(ctx context.Context, binPath string) stri
 }
 
 func parseDartVersion(out string) string {
-	// e.g. "Dart SDK version: 3.7.2 (stable) ..."
 	for _, field := range strings.Fields(out) {
 		if _, ok := semver.Parse(field); ok && strings.Contains(field, ".") {
 			return field
@@ -219,14 +208,16 @@ func parseDartVersion(out string) string {
 func (p *DartProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "dart", "pub", "global", "list")
 	if err != nil {
-		return nil, nil
+		return nil, formatCmdErr("dart pub global list", res, err)
 	}
 
 	type dartPkg struct{ name, version string }
 	var pkgs []dartPkg
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		// Hosted pub.dev activations have exactly 2 fields ("<pkg> <ver>");
+		// local path and git activations have trailing descriptors ("at path ...", "from Git ...").
+		if len(fields) != 2 {
 			continue
 		}
 		if _, ok := semver.Parse(fields[1]); !ok {
@@ -239,6 +230,7 @@ func (p *DartProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 	}
 
 	var updates []core.Update
+	var firstErr error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
@@ -261,6 +253,13 @@ func (p *DartProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			}
 			u := "https://pub.dev/api/packages/" + url.PathEscape(name)
 			if err := fetchJSON(ctx, p.client, u, &resp); err != nil {
+				if !isNotFoundErr(err) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
 				return
 			}
 			curV, ok1 := semver.Parse(current)
@@ -279,7 +278,6 @@ func (p *DartProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 				if upd.Homepage == "" {
 					upd.Homepage = "https://pub.dev/packages/" + name
 				}
-				upd.Command = p.UpgradeCommand(upd)
 				mu.Lock()
 				updates = append(updates, upd)
 				mu.Unlock()
@@ -287,14 +285,12 @@ func (p *DartProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 		}(pkg.name, pkg.version)
 	}
 	wg.Wait()
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
 }
 
 func (p *DartProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"dart", "pub", "global", "activate", upd.Name}
-}
-
-func (p *DartProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

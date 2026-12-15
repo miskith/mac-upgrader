@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -11,7 +10,7 @@ import (
 	"github.com/miskith/mac-upgrader/internal/semver"
 )
 
-var gemOutdatedRe = regexp.MustCompile(`^(\S+)\s+\(([^\s<]+)\s*<\s*([^\s)]+)\)`)
+var gemOutdatedRe = regexp.MustCompile(`^(\S+)\s+\(([^<]+?)\s*<\s*([^\s)]+)\)`)
 
 // GemProvider manages RubyGems updates.
 type GemProvider struct {
@@ -25,7 +24,6 @@ func NewGemProvider(runner detect.Runner) *GemProvider {
 func (p *GemProvider) ID() string              { return "gem" }
 func (p *GemProvider) Name() string            { return "RubyGems" }
 func (p *GemProvider) Category() core.Category { return core.CategoryLanguage }
-func (p *GemProvider) Description() string     { return "Installed Ruby gems" }
 
 func (p *GemProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("gem")
@@ -49,7 +47,7 @@ func (p *GemProvider) Detect(ctx context.Context) core.Detection {
 func (p *GemProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "gem", "outdated")
 	if err != nil {
-		return nil, fmt.Errorf("gem outdated failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("gem outdated", res, err)
 	}
 
 	var updates []core.Update
@@ -58,8 +56,10 @@ func (p *GemProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 		if len(m) != 4 {
 			continue
 		}
-		name, cur, lat := m[1], m[2], m[3]
-		u := core.Update{
+		name, rawCur, lat := m[1], m[2], m[3]
+		// Multi-version output looks like "rake (13.0.6, 13.0.3 < 13.2.1)"; take the newest installed.
+		cur := strings.TrimSpace(strings.Split(rawCur, ",")[0])
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
@@ -67,18 +67,11 @@ func (p *GemProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 			LatestVersion:  lat,
 			Bump:           semver.ClassifyBump(cur, lat),
 			Homepage:       "https://rubygems.org/gems/" + name,
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
 
 func (p *GemProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"gem", "update", upd.Name}
-}
-
-func (p *GemProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

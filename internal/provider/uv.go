@@ -24,7 +24,6 @@ func NewUVProvider(runner detect.Runner, client *http.Client) *UVProvider {
 func (p *UVProvider) ID() string              { return "uv" }
 func (p *UVProvider) Name() string            { return "uv (Python Tools)" }
 func (p *UVProvider) Category() core.Category { return core.CategoryPython }
-func (p *UVProvider) Description() string     { return "Global Python tools managed by Astral uv" }
 
 func (p *UVProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("uv")
@@ -53,7 +52,13 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 		return nil, nil
 	}
 
+	res, toolErr := p.runner.Run(ctx, "uv", "tool", "list")
+	if toolErr != nil && det.BrewManaged {
+		return nil, formatCmdErr("uv tool list", res, toolErr)
+	}
+
 	var updates []core.Update
+	var firstErr error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -63,13 +68,22 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 		go func() {
 			defer wg.Done()
 			latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, "uv")
-			if err != nil || latest == "" {
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			if latest == "" {
 				return
 			}
 			curV, ok1 := semver.Parse(det.Version)
 			latV, ok2 := semver.Parse(latest)
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
-				u := core.Update{
+				mu.Lock()
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           "uv (self)",
@@ -80,17 +94,13 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 					Homepage:       homepage,
 					RepoURL:        repo,
 					Metadata:       map[string]string{"kind": "self"},
-				}
-				u.Command = p.UpgradeCommand(u)
-				mu.Lock()
-				updates = append(updates, u)
+				})
 				mu.Unlock()
 			}
 		}()
 	}
 
-	res, err := p.runner.Run(ctx, "uv", "tool", "list")
-	if err == nil {
+	if toolErr == nil {
 		tools := parseUVToolList(res.Stdout)
 		sem := make(chan struct{}, 6)
 		for _, tool := range tools {
@@ -101,13 +111,24 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 				defer func() { <-sem }()
 
 				latest, homepage, repo, err := fetchPyPILatest(ctx, p.client, name)
-				if err != nil || latest == "" {
+				if err != nil {
+					if !isNotFoundErr(err) {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						mu.Unlock()
+					}
+					return
+				}
+				if latest == "" {
 					return
 				}
 				curV, ok1 := semver.Parse(current)
 				latV, ok2 := semver.Parse(latest)
 				if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
-					u := core.Update{
+					mu.Lock()
+					updates = append(updates, core.Update{
 						ProviderID:     p.ID(),
 						ProviderName:   p.Name(),
 						Name:           name,
@@ -117,10 +138,7 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 						Homepage:       homepage,
 						RepoURL:        repo,
 						Metadata:       map[string]string{"kind": "tool"},
-					}
-					u.Command = p.UpgradeCommand(u)
-					mu.Lock()
-					updates = append(updates, u)
+					})
 					mu.Unlock()
 				}
 			}(tool.name, tool.version)
@@ -128,6 +146,12 @@ func (p *UVProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 	}
 
 	wg.Wait()
+	if toolErr != nil && len(updates) == 0 {
+		return nil, formatCmdErr("uv tool list", res, toolErr)
+	}
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
 }
 
@@ -136,11 +160,6 @@ func (p *UVProvider) UpgradeCommand(upd core.Update) []string {
 		return []string{"uv", "self", "update"}
 	}
 	return []string{"uv", "tool", "upgrade", upd.Name}
-}
-
-func (p *UVProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 func parseUVVersion(out string) string {

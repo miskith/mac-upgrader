@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -25,7 +24,6 @@ func NewMasProvider(runner detect.Runner) *MasProvider {
 func (p *MasProvider) ID() string              { return "mas" }
 func (p *MasProvider) Name() string            { return "Mac App Store (mas)" }
 func (p *MasProvider) Category() core.Category { return core.CategorySystem }
-func (p *MasProvider) Description() string     { return "Mac App Store applications via mas CLI" }
 
 func (p *MasProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("mas")
@@ -44,7 +42,7 @@ func (p *MasProvider) Detect(ctx context.Context) core.Detection {
 func (p *MasProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "mas", "outdated")
 	if err != nil {
-		return nil, fmt.Errorf("mas outdated failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("mas outdated", res, err)
 	}
 
 	var updates []core.Update
@@ -54,7 +52,7 @@ func (p *MasProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 			continue
 		}
 		appID, name, cur, lat := m[1], strings.TrimSpace(m[2]), m[3], m[4]
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
@@ -62,9 +60,7 @@ func (p *MasProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 			CurrentVersion: cur,
 			LatestVersion:  lat,
 			Bump:           semver.ClassifyBump(cur, lat),
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
@@ -75,9 +71,4 @@ func (p *MasProvider) UpgradeCommand(upd core.Update) []string {
 		target = upd.Name
 	}
 	return []string{"mas", "upgrade", target}
-}
-
-func (p *MasProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

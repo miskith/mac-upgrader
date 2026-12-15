@@ -143,3 +143,42 @@ func TestAliasFallbackAndDismiss(t *testing.T) {
 		t.Fatalf("expected Dismissed=true and ShouldPrompt=false, got %+v", dismissed)
 	}
 }
+
+func TestAliasWithApostropheInPathAndEmptyHomeGuard(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+	execDir := filepath.Join(tmp, "David's Tools")
+	_ = os.MkdirAll(execDir, 0o755)
+	execPath := filepath.Join(execDir, "mac-upgrader")
+	_ = os.WriteFile(execPath, []byte("x"), 0o755)
+
+	cfg := Config{
+		ExecPath: execPath,
+		HomeDir:  home,
+		PathEnv:  "/nonexistent/readonly",
+		ShellEnv: "/bin/zsh",
+		StateDir: filepath.Join(tmp, "state"),
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+		TempDir:  "/nonexistent/tmp",
+	}
+
+	st := CheckWithConfig(cfg)
+	if _, err := Install(st); err != nil {
+		t.Fatalf("Install with apostrophe path failed: %v", err)
+	}
+	if after := CheckWithConfig(cfg); !after.Installed {
+		t.Fatalf("expected apostrophe alias to be detected as Installed")
+	}
+	if _, err := UninstallWithConfig(cfg); err != nil {
+		t.Fatalf("Uninstall with apostrophe path failed: %v", err)
+	}
+
+	// Empty HomeDir must not fall back to relative ".zshrc".
+	emptyHomeCfg := cfg
+	emptyHomeCfg.HomeDir = ""
+	emptySt := CheckWithConfig(emptyHomeCfg)
+	if emptySt.TargetPath != "" || emptySt.ShouldPrompt() {
+		t.Fatalf("expected empty TargetPath and ShouldPrompt=false when HomeDir is empty, got %+v", emptySt)
+	}
+}

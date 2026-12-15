@@ -28,6 +28,7 @@ type brewOutdatedResponse struct {
 type brewInfoResponse struct {
 	Formulae []struct {
 		Name     string `json:"name"`
+		FullName string `json:"full_name"`
 		Homepage string `json:"homepage"`
 		URLs     struct {
 			Stable struct {
@@ -36,9 +37,10 @@ type brewInfoResponse struct {
 		} `json:"urls"`
 	} `json:"formulae"`
 	Casks []struct {
-		Token    string `json:"token"`
-		Homepage string `json:"homepage"`
-		URL      string `json:"url"`
+		Token     string `json:"token"`
+		FullToken string `json:"full_token"`
+		Homepage  string `json:"homepage"`
+		URL       string `json:"url"`
 	} `json:"casks"`
 }
 
@@ -54,9 +56,6 @@ func NewBrewFormulaProvider(runner detect.Runner) *BrewFormulaProvider {
 func (p *BrewFormulaProvider) ID() string              { return "brew-formula" }
 func (p *BrewFormulaProvider) Name() string            { return "Homebrew Formulae" }
 func (p *BrewFormulaProvider) Category() core.Category { return core.CategorySystem }
-func (p *BrewFormulaProvider) Description() string {
-	return "CLI tools and libraries installed via Homebrew"
-}
 
 func (p *BrewFormulaProvider) Detect(ctx context.Context) core.Detection {
 	return detectBrew(ctx, p.runner)
@@ -65,7 +64,7 @@ func (p *BrewFormulaProvider) Detect(ctx context.Context) core.Detection {
 func (p *BrewFormulaProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "brew", "outdated", "--formula", "--json=v2")
 	if err != nil {
-		return nil, fmt.Errorf("brew outdated --formula failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("brew outdated --formula", res, err)
 	}
 
 	var parsed brewOutdatedResponse
@@ -83,16 +82,14 @@ func (p *BrewFormulaProvider) CheckUpdates(ctx context.Context, _ core.CheckOpti
 		if len(f.InstalledVersions) > 0 {
 			cur = f.InstalledVersions[len(f.InstalledVersions)-1]
 		}
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           f.Name,
 			CurrentVersion: cur,
 			LatestVersion:  f.CurrentVersion,
 			Bump:           semver.ClassifyBump(cur, f.CurrentVersion),
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 		names = append(names, f.Name)
 	}
 
@@ -104,11 +101,6 @@ func (p *BrewFormulaProvider) CheckUpdates(ctx context.Context, _ core.CheckOpti
 
 func (p *BrewFormulaProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"brew", "upgrade", "--formula", upd.Name}
-}
-
-func (p *BrewFormulaProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 // BrewCaskProvider manages outdated Homebrew GUI apps / casks.
@@ -123,7 +115,6 @@ func NewBrewCaskProvider(runner detect.Runner) *BrewCaskProvider {
 func (p *BrewCaskProvider) ID() string              { return "brew-cask" }
 func (p *BrewCaskProvider) Name() string            { return "Homebrew Casks" }
 func (p *BrewCaskProvider) Category() core.Category { return core.CategorySystem }
-func (p *BrewCaskProvider) Description() string     { return "macOS GUI apps installed via Homebrew Cask" }
 
 func (p *BrewCaskProvider) Detect(ctx context.Context) core.Detection {
 	return detectBrew(ctx, p.runner)
@@ -137,7 +128,7 @@ func (p *BrewCaskProvider) CheckUpdates(ctx context.Context, opts core.CheckOpti
 
 	res, err := p.runner.Run(ctx, "brew", args...)
 	if err != nil {
-		return nil, fmt.Errorf("brew outdated --cask failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("brew outdated --cask", res, err)
 	}
 
 	var parsed brewOutdatedResponse
@@ -149,16 +140,19 @@ func (p *BrewCaskProvider) CheckUpdates(ctx context.Context, opts core.CheckOpti
 	names := make([]string, 0, len(parsed.Casks))
 	for _, c := range parsed.Casks {
 		cur := extractInstalledVersion(c.InstalledVersions)
-		u := core.Update{
+		var meta map[string]string
+		if opts.GreedyCasks {
+			meta = map[string]string{"greedy": "true"}
+		}
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           c.Name,
 			CurrentVersion: cur,
 			LatestVersion:  c.CurrentVersion,
 			Bump:           semver.ClassifyBump(cur, c.CurrentVersion),
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+			Metadata:       meta,
+		})
 		names = append(names, c.Name)
 	}
 
@@ -169,12 +163,10 @@ func (p *BrewCaskProvider) CheckUpdates(ctx context.Context, opts core.CheckOpti
 }
 
 func (p *BrewCaskProvider) UpgradeCommand(upd core.Update) []string {
+	if upd.Metadata != nil && upd.Metadata["greedy"] == "true" {
+		return []string{"brew", "upgrade", "--cask", "--greedy", upd.Name}
+	}
 	return []string{"brew", "upgrade", "--cask", upd.Name}
-}
-
-func (p *BrewCaskProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 func detectBrew(ctx context.Context, runner detect.Runner) core.Detection {
@@ -215,7 +207,8 @@ func enrichBrewFormulaMetadata(ctx context.Context, runner detect.Runner, names 
 	if err := json.Unmarshal([]byte(res.Stdout), &info); err != nil {
 		return
 	}
-	byName := make(map[string]struct{ homepage, repo string }, len(info.Formulae))
+	type meta struct{ homepage, repo string }
+	byName := make(map[string]meta, len(info.Formulae)*2)
 	for _, f := range info.Formulae {
 		repo := ""
 		if strings.Contains(f.URLs.Stable.URL, "github.com/") {
@@ -223,12 +216,16 @@ func enrichBrewFormulaMetadata(ctx context.Context, runner detect.Runner, names 
 		} else if strings.Contains(f.Homepage, "github.com/") {
 			repo = f.Homepage
 		}
-		byName[f.Name] = struct{ homepage, repo string }{homepage: f.Homepage, repo: repo}
+		m := meta{homepage: f.Homepage, repo: repo}
+		byName[f.Name] = m
+		if f.FullName != "" {
+			byName[f.FullName] = m
+		}
 	}
 	for i := range updates {
-		if meta, ok := byName[updates[i].Name]; ok {
-			updates[i].Homepage = meta.homepage
-			updates[i].RepoURL = meta.repo
+		if m, ok := byName[updates[i].Name]; ok {
+			updates[i].Homepage = m.homepage
+			updates[i].RepoURL = m.repo
 		}
 	}
 }
@@ -243,7 +240,8 @@ func enrichBrewCaskMetadata(ctx context.Context, runner detect.Runner, names []s
 	if err := json.Unmarshal([]byte(res.Stdout), &info); err != nil {
 		return
 	}
-	byToken := make(map[string]struct{ homepage, repo string }, len(info.Casks))
+	type meta struct{ homepage, repo string }
+	byToken := make(map[string]meta, len(info.Casks)*2)
 	for _, c := range info.Casks {
 		repo := ""
 		if strings.Contains(c.URL, "github.com/") {
@@ -251,12 +249,16 @@ func enrichBrewCaskMetadata(ctx context.Context, runner detect.Runner, names []s
 		} else if strings.Contains(c.Homepage, "github.com/") {
 			repo = c.Homepage
 		}
-		byToken[c.Token] = struct{ homepage, repo string }{homepage: c.Homepage, repo: repo}
+		m := meta{homepage: c.Homepage, repo: repo}
+		byToken[c.Token] = m
+		if c.FullToken != "" {
+			byToken[c.FullToken] = m
+		}
 	}
 	for i := range updates {
-		if meta, ok := byToken[updates[i].Name]; ok {
-			updates[i].Homepage = meta.homepage
-			updates[i].RepoURL = meta.repo
+		if m, ok := byToken[updates[i].Name]; ok {
+			updates[i].Homepage = m.homepage
+			updates[i].RepoURL = m.repo
 		}
 	}
 }

@@ -24,7 +24,6 @@ func NewGHProvider(runner detect.Runner, client *http.Client) *GHProvider {
 func (p *GHProvider) ID() string              { return "gh" }
 func (p *GHProvider) Name() string            { return "GitHub CLI Extensions" }
 func (p *GHProvider) Category() core.Category { return core.CategoryCLI }
-func (p *GHProvider) Description() string     { return "Extensions installed for the GitHub CLI (gh)" }
 
 func (p *GHProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("gh")
@@ -46,7 +45,10 @@ func (p *GHProvider) Detect(ctx context.Context) core.Detection {
 
 func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "gh", "extension", "list")
-	if err != nil || strings.TrimSpace(res.Stdout) == "" {
+	if err != nil {
+		return nil, formatCmdErr("gh extension list", res, err)
+	}
+	if strings.TrimSpace(res.Stdout) == "" {
 		return nil, nil
 	}
 
@@ -64,7 +66,10 @@ func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 		name := strings.TrimSpace(parts[0])
 		repo := strings.TrimSpace(parts[1])
 		ver := strings.TrimPrefix(strings.TrimSpace(parts[2]), "v")
-		if name == "" || !strings.Contains(repo, "/") {
+		if name == "" || strings.Count(repo, "/") != 1 {
+			continue
+		}
+		if _, ok := semver.Parse(ver); !ok {
 			continue
 		}
 		exts = append(exts, extEntry{name: name, repo: repo, version: ver})
@@ -74,6 +79,7 @@ func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 	}
 
 	var updates []core.Update
+	var firstErr error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
@@ -89,7 +95,17 @@ func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 				TagName string `json:"tag_name"`
 			}
 			u := "https://api.github.com/repos/" + e.repo + "/releases/latest"
-			if err := fetchJSON(ctx, p.client, u, &rel); err != nil || rel.TagName == "" {
+			if err := fetchJSON(ctx, p.client, u, &rel); err != nil {
+				if !isNotFoundErr(err) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+				return
+			}
+			if rel.TagName == "" {
 				return
 			}
 			latest := strings.TrimPrefix(rel.TagName, "v")
@@ -97,7 +113,8 @@ func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 			latV, ok2 := semver.Parse(latest)
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
 				shortName := strings.TrimPrefix(e.name, "gh ")
-				upd := core.Update{
+				mu.Lock()
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           e.name,
@@ -107,15 +124,15 @@ func (p *GHProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]c
 					Bump:           semver.ClassifyBump(e.version, latest),
 					Homepage:       "https://github.com/" + e.repo,
 					RepoURL:        "https://github.com/" + e.repo,
-				}
-				upd.Command = p.UpgradeCommand(upd)
-				mu.Lock()
-				updates = append(updates, upd)
+				})
 				mu.Unlock()
 			}
 		}(ext)
 	}
 	wg.Wait()
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
 }
 
@@ -125,9 +142,4 @@ func (p *GHProvider) UpgradeCommand(upd core.Update) []string {
 		target = upd.Name
 	}
 	return []string{"gh", "extension", "upgrade", target}
-}
-
-func (p *GHProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

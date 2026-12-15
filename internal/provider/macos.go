@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -27,7 +26,6 @@ func NewMacOSProvider(runner detect.Runner) *MacOSProvider {
 func (p *MacOSProvider) ID() string              { return "macos" }
 func (p *MacOSProvider) Name() string            { return "macOS Software Update" }
 func (p *MacOSProvider) Category() core.Category { return core.CategorySystem }
-func (p *MacOSProvider) Description() string     { return "Apple system and Command Line Tools updates" }
 
 func (p *MacOSProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("softwareupdate")
@@ -39,14 +37,14 @@ func (p *MacOSProvider) Detect(ctx context.Context) core.Detection {
 		Available:  true,
 		BinaryPath: path,
 		Version:    detect.FirstLine(res.Stdout),
-		Note:       "installing system updates may prompt for admin privileges",
+		Note:       "installing system updates requires admin privileges",
 	}
 }
 
 func (p *MacOSProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "softwareupdate", "-l")
 	if err != nil && !strings.Contains(res.Stdout+res.Stderr, "No new software available") {
-		return nil, fmt.Errorf("softwareupdate -l failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("softwareupdate -l", res, err)
 	}
 
 	var updates []core.Update
@@ -62,7 +60,7 @@ func (p *MacOSProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 			if m := swUpdateMetaRe.FindStringSubmatch(line); len(m) == 3 {
 				title := strings.TrimSpace(m[1])
 				ver := strings.TrimSpace(m[2])
-				u := core.Update{
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           title,
@@ -70,9 +68,7 @@ func (p *MacOSProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 					CurrentVersion: "installed",
 					LatestVersion:  ver,
 					Bump:           core.BumpUnknown,
-				}
-				u.Command = p.UpgradeCommand(u)
-				updates = append(updates, u)
+				})
 				pendingLabel = ""
 			}
 		}
@@ -87,9 +83,4 @@ func (p *MacOSProvider) UpgradeCommand(upd core.Update) []string {
 		target = upd.Name
 	}
 	return []string{"softwareupdate", "-i", target}
-}
-
-func (p *MacOSProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

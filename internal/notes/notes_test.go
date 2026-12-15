@@ -91,3 +91,55 @@ func TestFetcherCachesAndExtractsBreakingNotes(t *testing.T) {
 		t.Fatalf("unexpected notes result: %+v", first)
 	}
 }
+
+func TestScopedNPMRepoLookupAndTransientErrorNotCached(t *testing.T) {
+	attempt := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(req.URL.String(), "registry.npmjs.org/@biomejs%2Fbiome"):
+				if strings.HasSuffix(req.URL.Path, "/latest") {
+					return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"repository":{"url":"https://github.com/biomejs/biome"}}`)),
+					Header:     make(http.Header),
+				}, nil
+			case strings.Contains(req.URL.String(), "api.github.com/repos/biomejs/biome/releases"):
+				attempt++
+				if attempt == 1 {
+					return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`[{"tag_name":"v2.0.0","html_url":"https://github.com/biomejs/biome/releases/tag/v2.0.0","body":"## Breaking Changes\n- New config schema"}]`)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+			}
+		}),
+	}
+
+	fetcher := NewFetcher(client, "")
+	upd := core.Update{ProviderID: "npm", Name: "@biomejs/biome", LatestVersion: "2.0.0"}
+
+	// First attempt fails with transient 503 -> should NOT be cached.
+	first := fetcher.Fetch(context.Background(), upd)
+	if first.Error == "" {
+		t.Fatalf("expected transient error on first fetch")
+	}
+
+	// Second attempt succeeds -> proving transient errors are not cached.
+	second := fetcher.Fetch(context.Background(), upd)
+	if second.Error != "" || !second.HasBreaking {
+		t.Fatalf("expected second fetch to succeed with breaking notes, got %+v", second)
+	}
+}
+
+func TestExtractGitHubRepoSkipsSponsors(t *testing.T) {
+	if _, _, ok := ExtractGitHubRepo("https://github.com/sponsors/someauthor"); ok {
+		t.Fatalf("expected sponsor URL to be rejected")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/miskith/mac-upgrader/internal/core"
 	"github.com/miskith/mac-upgrader/internal/detect"
@@ -93,6 +94,7 @@ type upgradeEventMsg struct {
 }
 
 type cleanupDoneMsg struct {
+	seq    int
 	output string
 	err    error
 }
@@ -105,7 +107,8 @@ type Model struct {
 	width  int
 	height int
 
-	spinner spinner.Model
+	spinner      spinner.Model
+	activeCancel context.CancelFunc
 
 	// First-run global install prompt
 	installCursor int // 0 = Install, 1 = Not now, 2 = Don't ask again
@@ -144,8 +147,10 @@ type Model struct {
 	// Summary phase
 	summaryCursor  int
 	showSummaryErr bool
+	cleanupSeq     int
 	cleanupRunning bool
 	cleanupMessage string
+	cleanupErr     bool
 	statusBanner   string
 	statusIsError  bool
 }
@@ -182,6 +187,13 @@ func NewModel(opts Options) Model {
 	}
 }
 
+func (m *Model) cancelActive() {
+	if m.activeCancel != nil {
+		m.activeCancel()
+		m.activeCancel = nil
+	}
+}
+
 func (m Model) Init() tea.Cmd {
 	// Always start provider detection immediately in the background so that
 	// even if the first-run install prompt is displayed, providers are ready
@@ -211,6 +223,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case checkEventMsg:
 		if msg.closed {
+			m.activeCancel = nil
 			m.finishChecking()
 			return m, m.prefetchMajorNotesCmd()
 		}
@@ -236,6 +249,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case upgradeEventMsg:
 		if msg.closed || msg.ev.kind == "all_done" {
+			m.activeCancel = nil
 			m.totalDuration = time.Since(m.upgradeStart)
 			m.screen = ScreenSummary
 			m.summaryCursor = 0
@@ -246,7 +260,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upgradeIndex = msg.ev.index
 			m.upgradeLogs = nil
 		case "log":
-			m.upgradeLogs = append(m.upgradeLogs, msg.ev.line)
+			m.upgradeLogs = append(m.upgradeLogs, ansi.Strip(msg.ev.line))
 			if len(m.upgradeLogs) > 40 {
 				m.upgradeLogs = m.upgradeLogs[len(m.upgradeLogs)-40:]
 			}
@@ -256,11 +270,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, waitForUpgradeEvent(m.upgradeChan)
 
 	case cleanupDoneMsg:
+		if msg.seq != m.cleanupSeq {
+			return m, nil
+		}
+		m.activeCancel = nil
 		m.cleanupRunning = false
 		if msg.err != nil {
 			m.cleanupMessage = "brew cleanup failed: " + msg.err.Error()
+			m.cleanupErr = true
 		} else {
 			m.cleanupMessage = "brew cleanup completed successfully"
+			m.cleanupErr = false
 		}
 		return m, nil
 
@@ -339,6 +359,7 @@ func bumpPriority(b core.BumpType) int {
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "ctrl+c" {
+		m.cancelActive()
 		return m, tea.Quit
 	}
 
@@ -348,6 +369,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case ScreenDetecting, ScreenChecking:
 		if key == "q" {
+			m.cancelActive()
 			return m, tea.Quit
 		}
 
@@ -358,7 +380,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleUpdateSelectKey(msg)
 
 	case ScreenUpgrading:
-		// Wait for upgrades to finish cleanly; Ctrl+C exits immediately.
+		// Wait for upgrades to finish cleanly; Ctrl+C cancels active subprocess and exits.
 		return m, nil
 
 	case ScreenSummary:
@@ -371,6 +393,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleInstallPromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q":
+		m.cancelActive()
 		return m, tea.Quit
 	case "up", "k":
 		if m.installCursor > 0 {
@@ -434,8 +457,8 @@ func (m Model) handleProviderSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc", "enter":
 			m.providerFilterMode = false
 		case "backspace":
-			if len(m.providerFilter) > 0 {
-				m.providerFilter = m.providerFilter[:len(m.providerFilter)-1]
+			if m.providerFilter != "" {
+				m.providerFilter = trimLastRune(m.providerFilter)
 				m.providerCursor = 0
 			}
 		default:
@@ -453,6 +476,7 @@ func (m Model) handleProviderSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "q":
+		m.cancelActive()
 		return m, tea.Quit
 	case "/":
 		m.providerFilterMode = true
@@ -503,8 +527,8 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc", "enter":
 			m.updateFilterMode = false
 		case "backspace":
-			if len(m.updateFilter) > 0 {
-				m.updateFilter = m.updateFilter[:len(m.updateFilter)-1]
+			if m.updateFilter != "" {
+				m.updateFilter = trimLastRune(m.updateFilter)
 				m.updateCursor = 0
 			}
 		default:
@@ -522,6 +546,7 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "q":
+		m.cancelActive()
 		return m, tea.Quit
 	case "b":
 		m.screen = ScreenSelectProviders
@@ -566,7 +591,6 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.updates[idx].selected = !allSelected
 		}
 	case "m":
-		// Select all non-major (safe) updates and deselect major bumps.
 		for _, idx := range visible {
 			m.updates[idx].selected = m.updates[idx].update.Bump != core.BumpMajor
 		}
@@ -596,12 +620,19 @@ func (m Model) handleUpdateSelectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "enter":
+		m.cancelActive()
 		return m, tea.Quit
 	case "r":
+		m.cancelActive()
+		m.cleanupSeq++
 		m.screen = ScreenDetecting
 		m.detectedReady = false
 		m.results = nil
+		m.cleanupRunning = false
 		m.cleanupMessage = ""
+		m.cleanupErr = false
+		m.statusBanner = ""
+		m.statusIsError = false
 		m.showSummaryErr = false
 		return m, m.detectProvidersCmd()
 	case "up", "k":
@@ -616,8 +647,12 @@ func (m Model) handleSummaryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.showSummaryErr = !m.showSummaryErr
 	case "c":
 		if m.hasBrewSuccess() && !m.opts.DryRun && !m.cleanupRunning && m.cleanupMessage == "" {
+			m.cancelActive()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			m.activeCancel = cancel
+			m.cleanupSeq++
 			m.cleanupRunning = true
-			return m, m.runBrewCleanupCmd()
+			return m, m.runBrewCleanupCmd(ctx, m.cleanupSeq)
 		}
 	}
 	return m, nil
@@ -692,6 +727,10 @@ func (m Model) detectProvidersCmd() tea.Cmd {
 }
 
 func (m Model) startChecking(selected []core.Provider) (Model, tea.Cmd) {
+	m.cancelActive()
+	ctx, cancel := context.WithCancel(context.Background())
+	m.activeCancel = cancel
+
 	m.screen = ScreenChecking
 	m.checkedCnt = 0
 	m.checkStates = make([]checkState, len(selected))
@@ -705,10 +744,13 @@ func (m Model) startChecking(selected []core.Provider) (Model, tea.Cmd) {
 	concurrency := m.opts.Concurrency
 
 	go func() {
-		provider.CheckAll(context.Background(), selected, opts, concurrency, func(res core.CheckResult) {
-			ch <- res
+		defer close(ch)
+		provider.CheckAll(ctx, selected, opts, concurrency, func(res core.CheckResult) {
+			select {
+			case ch <- res:
+			case <-ctx.Done():
+			}
 		})
-		close(ch)
 	}()
 
 	return m, waitForCheckEvent(ch)
@@ -728,8 +770,12 @@ func (m *Model) prefetchMajorNotesCmd() tea.Cmd {
 	if !m.opts.FetchNotes || m.opts.NotesFetcher == nil {
 		return nil
 	}
+	limit := max(4, m.opts.Concurrency)
 	var cmds []tea.Cmd
 	for _, item := range m.updates {
+		if len(cmds) >= limit {
+			break
+		}
 		if item.update.Bump == core.BumpMajor && item.update.Notes == nil {
 			key := item.update.Key()
 			m.loadingNotes[key] = true
@@ -758,7 +804,7 @@ func (m *Model) fetchFocusedNotesCmd() tea.Cmd {
 	}
 	upd := m.updates[visible[m.updateCursor]].update
 	key := upd.Key()
-	if upd.Notes != nil || m.loadingNotes[key] {
+	if m.loadingNotes[key] || (upd.Notes != nil && upd.Notes.Error == "") {
 		return nil
 	}
 	m.loadingNotes[key] = true
@@ -771,6 +817,10 @@ func (m *Model) fetchFocusedNotesCmd() tea.Cmd {
 }
 
 func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
+	m.cancelActive()
+	ctx, cancel := context.WithCancel(context.Background())
+	m.activeCancel = cancel
+
 	m.screen = ScreenUpgrading
 	m.upgradeQueue = selected
 	m.upgradeIndex = 0
@@ -786,11 +836,27 @@ func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
 	ch := make(chan upgradeEvent, 64)
 	m.upgradeChan = ch
 	dryRun := m.opts.DryRun
+	runner := m.opts.Runner
 	histStore := m.opts.HistoryStore
 
+	emit := func(ev upgradeEvent) bool {
+		select {
+		case ch <- ev:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
 	go func() {
+		defer close(ch)
 		for idx, upd := range selected {
-			ch <- upgradeEvent{kind: "start", index: idx}
+			if ctx.Err() != nil {
+				return
+			}
+			if !emit(upgradeEvent{kind: "start", index: idx}) {
+				return
+			}
 			start := time.Now()
 			prov := providerMap[upd.ProviderID]
 			cmdArgs := upd.Command
@@ -804,16 +870,24 @@ func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
 			if dryRun {
 				line := "[dry-run] would run: " + cmdStr
 				outBuf.WriteString(line + "\n")
-				ch <- upgradeEvent{kind: "log", index: idx, line: line}
-				time.Sleep(80 * time.Millisecond)
-			} else if prov == nil {
-				runErr = fmt.Errorf("provider %q not found", upd.ProviderID)
+				emit(upgradeEvent{kind: "log", index: idx, line: line})
+				select {
+				case <-time.After(80 * time.Millisecond):
+				case <-ctx.Done():
+					return
+				}
+			} else if len(cmdArgs) == 0 || runner == nil {
+				runErr = fmt.Errorf("no upgrade command available for %s", upd.Name)
 			} else {
-				ch <- upgradeEvent{kind: "log", index: idx, line: "$ " + cmdStr}
-				runErr = prov.Upgrade(context.Background(), upd, func(line string) {
+				emit(upgradeEvent{kind: "log", index: idx, line: "$ " + cmdStr})
+				runErr = runner.RunStream(ctx, func(line string) {
 					outBuf.WriteString(line + "\n")
-					ch <- upgradeEvent{kind: "log", index: idx, line: line}
-				})
+					emit(upgradeEvent{kind: "log", index: idx, line: line})
+				}, cmdArgs[0], cmdArgs[1:]...)
+			}
+
+			if ctx.Err() != nil {
+				return
 			}
 
 			res := core.UpgradeResult{
@@ -830,10 +904,11 @@ func (m Model) startUpgrading(selected []core.Update) (Model, tea.Cmd) {
 			if histStore != nil {
 				_ = histStore.Record(res)
 			}
-			ch <- upgradeEvent{kind: "done", index: idx, result: res}
+			if !emit(upgradeEvent{kind: "done", index: idx, result: res}) {
+				return
+			}
 		}
-		ch <- upgradeEvent{kind: "all_done"}
-		close(ch)
+		emit(upgradeEvent{kind: "all_done"})
 	}()
 
 	return m, waitForUpgradeEvent(ch)
@@ -849,13 +924,21 @@ func waitForUpgradeEvent(ch <-chan upgradeEvent) tea.Cmd {
 	}
 }
 
-func (m Model) runBrewCleanupCmd() tea.Cmd {
+func (m Model) runBrewCleanupCmd(ctx context.Context, seq int) tea.Cmd {
 	runner := m.opts.Runner
 	return func() tea.Msg {
 		if runner == nil {
-			return cleanupDoneMsg{err: fmt.Errorf("no command runner available")}
+			return cleanupDoneMsg{seq: seq, err: fmt.Errorf("no command runner available")}
 		}
-		res, err := runner.Run(context.Background(), "brew", "cleanup")
-		return cleanupDoneMsg{output: res.Stdout, err: err}
+		res, err := runner.Run(ctx, "brew", "cleanup")
+		return cleanupDoneMsg{seq: seq, output: res.Stdout, err: err}
 	}
+}
+
+func trimLastRune(s string) string {
+	runes := []rune(s)
+	if len(runes) == 0 {
+		return ""
+	}
+	return string(runes[:len(runes)-1])
 }

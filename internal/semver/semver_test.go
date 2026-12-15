@@ -25,6 +25,8 @@ func TestParse(t *testing.T) {
 		{"1.2.3+build.4", true, 1, 2, 3, 0, ""},
 		{"latest", false, 0, 0, 0, 0, ""},
 		{"HEAD", false, 0, 0, 0, 0, ""},
+		{"1abc.2def", false, 0, 0, 0, 0, ""},
+		{"1.0.0 <2.0.0", false, 0, 0, 0, 0, ""},
 		{"", false, 0, 0, 0, 0, ""},
 	}
 
@@ -56,9 +58,12 @@ func TestClassifyBump(t *testing.T) {
 		{"1.2.3", "1.2.4", core.BumpPatch},
 		{"1.2.3", "1.2.3_1", core.BumpPatch},
 		{"1.2.3-rc.1", "1.2.3", core.BumpPatch},
+		{"1.2.3-rc.2", "1.2.3-rc.10", core.BumpPatch},
 		{"1.2.3", "1.2.3", core.BumpUnknown},
 		{"latest", "latest", core.BumpUnknown},
 		{"2.0.0", "1.9.0", core.BumpUnknown},
+		{"1.2.4", "1.2.3_1", core.BumpUnknown},
+		{"1.2.3-rc.2", "1.2.3-rc.1", core.BumpUnknown},
 	}
 
 	for _, tc := range tests {

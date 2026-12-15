@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,7 +22,6 @@ type Entry struct {
 	LatestVersion  string    `json:"latest_version"`
 	Bump           string    `json:"bump"`
 	Success        bool      `json:"success"`
-	DryRun         bool      `json:"dry_run,omitempty"`
 	Command        string    `json:"command"`
 	Error          string    `json:"error,omitempty"`
 	DurationMs     int64     `json:"duration_ms"`
@@ -38,7 +38,7 @@ func DefaultPath() string {
 		return filepath.Join(xdg, "mac-upgrader", "history.jsonl")
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
+	if err != nil || home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".local", "state", "mac-upgrader", "history.jsonl")
@@ -101,6 +101,7 @@ func (s *Store) ReadRecent(limit int) ([]Entry, error) {
 
 	var all []Entry
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -115,10 +116,7 @@ func (s *Store) ReadRecent(limit int) ([]Entry, error) {
 		return nil, err
 	}
 
-	// Reverse so newest comes first.
-	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
-		all[i], all[j] = all[j], all[i]
-	}
+	slices.Reverse(all)
 	if limit > 0 && len(all) > limit {
 		all = all[:limit]
 	}

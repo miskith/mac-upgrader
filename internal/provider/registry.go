@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -19,15 +20,40 @@ const (
 	defaultHTTPTimeout     = 10 * time.Second
 )
 
-// DefaultHTTPClient returns an HTTP client configured with reasonable timeouts.
-func DefaultHTTPClient() *http.Client {
-	return &http.Client{Timeout: defaultHTTPTimeout}
+type githubAuthTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *githubAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.token != "" && req.URL != nil && strings.EqualFold(req.URL.Host, "api.github.com") {
+		cloned := req.Clone(req.Context())
+		if cloned.Header.Get("Authorization") == "" {
+			cloned.Header.Set("Authorization", "Bearer "+t.token)
+		}
+		req = cloned
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+// NewHTTPClient returns an HTTP client configured with reasonable timeouts
+// and optional GitHub bearer authentication for api.github.com requests.
+func NewHTTPClient(githubToken string) *http.Client {
+	client := &http.Client{Timeout: defaultHTTPTimeout}
+	if tok := strings.TrimSpace(githubToken); tok != "" {
+		client.Transport = &githubAuthTransport{token: tok}
+	}
+	return client
 }
 
 // DefaultProviders constructs the ordered list of all built-in macOS providers.
 func DefaultProviders(runner detect.Runner, client *http.Client) []core.Provider {
 	if client == nil {
-		client = DefaultHTTPClient()
+		client = NewHTTPClient("")
 	}
 	return []core.Provider{
 		NewBrewFormulaProvider(runner),
@@ -77,7 +103,9 @@ func FilterPinnedUpdates(updates []core.Update, pins []string) []core.Update {
 	pinSet := toLowerSet(pins)
 	out := make([]core.Update, 0, len(updates))
 	for _, u := range updates {
-		if pinSet[strings.ToLower(u.Name)] || pinSet[strings.ToLower(u.Key())] {
+		if pinSet[strings.ToLower(u.Name)] ||
+			pinSet[strings.ToLower(u.Key())] ||
+			pinSet[strings.ToLower(u.ProviderID+":"+u.Name)] {
 			continue
 		}
 		out = append(out, u)
@@ -134,8 +162,12 @@ func CheckAll(
 		wg.Add(1)
 		go func(idx int, prov core.Provider) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 
 			start := time.Now()
 			checkCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
@@ -169,6 +201,14 @@ func CheckAll(
 	return results
 }
 
+func formatCmdErr(op string, res detect.CmdResult, err error) error {
+	stderr := strings.TrimSpace(res.Stderr)
+	if stderr != "" {
+		return fmt.Errorf("%s: %s (%w)", op, stderr, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
 func toLowerSet(items []string) map[string]bool {
 	set := make(map[string]bool, len(items))
 	for _, item := range items {
@@ -182,12 +222,30 @@ func toLowerSet(items []string) map[string]bool {
 
 // fetchJSON performs a GET request and decodes the JSON body into dst.
 func fetchJSON(ctx context.Context, client *http.Client, rawURL string, dst any) error {
+	return fetchJSONWithAccept(ctx, client, rawURL, "application/json", dst)
+}
+
+type httpStatusError struct {
+	StatusCode int
+	URL        string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d from %s", e.StatusCode, e.URL)
+}
+
+func isNotFoundErr(err error) bool {
+	var st *httpStatusError
+	return errors.As(err, &st) && st.StatusCode == http.StatusNotFound
+}
+
+func fetchJSONWithAccept(ctx context.Context, client *http.Client, rawURL, accept string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "mac-upgrader/1.0 (+https://github.com/miskith/mac-upgrader)")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -196,7 +254,7 @@ func fetchJSON(ctx context.Context, client *http.Client, rawURL string, dst any)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+		return &httpStatusError{StatusCode: resp.StatusCode, URL: rawURL}
 	}
 	return json.NewDecoder(resp.Body).Decode(dst)
 }
@@ -209,6 +267,17 @@ type pypiResponse struct {
 	} `json:"info"`
 }
 
+var pypiRepoKeyPriority = []string{
+	"repository",
+	"source",
+	"source code",
+	"code",
+	"github",
+	"homepage",
+	"home",
+	"changelog",
+}
+
 func fetchPyPILatest(ctx context.Context, client *http.Client, pkg string) (version, homepage, repoURL string, err error) {
 	u := "https://pypi.org/pypi/" + url.PathEscape(pkg) + "/json"
 	var resp pypiResponse
@@ -216,16 +285,26 @@ func fetchPyPILatest(ctx context.Context, client *http.Client, pkg string) (vers
 		return "", "", "", err
 	}
 	homepage = resp.Info.HomePage
+
+	// Normalize keys for deterministic lookup (avoid Go random map iteration order).
+	lowered := make(map[string]string, len(resp.Info.ProjectURLs))
 	for k, v := range resp.Info.ProjectURLs {
-		lk := strings.ToLower(k)
-		if strings.Contains(v, "github.com/") && repoURL == "" {
-			repoURL = v
+		lowered[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+
+	for _, key := range pypiRepoKeyPriority {
+		v, ok := lowered[key]
+		if !ok || v == "" {
+			continue
 		}
-		if homepage == "" && (lk == "homepage" || lk == "home") {
+		if homepage == "" && (key == "homepage" || key == "home") {
 			homepage = v
 		}
+		if repoURL == "" && strings.Contains(v, "github.com/") && !strings.Contains(strings.ToLower(v), "github.com/sponsors/") {
+			repoURL = v
+		}
 	}
-	if repoURL == "" && strings.Contains(homepage, "github.com/") {
+	if repoURL == "" && strings.Contains(homepage, "github.com/") && !strings.Contains(strings.ToLower(homepage), "github.com/sponsors/") {
 		repoURL = homepage
 	}
 	return resp.Info.Version, homepage, repoURL, nil

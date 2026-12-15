@@ -24,9 +24,6 @@ func NewCargoProvider(runner detect.Runner) *CargoProvider {
 func (p *CargoProvider) ID() string              { return "cargo" }
 func (p *CargoProvider) Name() string            { return "Rustup & Cargo" }
 func (p *CargoProvider) Category() core.Category { return core.CategoryLanguage }
-func (p *CargoProvider) Description() string {
-	return "Rust toolchains (rustup) and installed Cargo binaries"
-}
 
 func (p *CargoProvider) Detect(ctx context.Context) core.Detection {
 	rustupPath, rustupErr := p.runner.LookPath("rustup")
@@ -68,17 +65,21 @@ func (p *CargoProvider) Detect(ctx context.Context) core.Detection {
 
 func (p *CargoProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	var updates []core.Update
+	var firstErr error
 
 	// 1. Check rustup toolchains.
 	if _, err := p.runner.LookPath("rustup"); err == nil {
-		if res, err := p.runner.Run(ctx, "rustup", "check"); err == nil {
+		res, err := p.runner.Run(ctx, "rustup", "check")
+		if err != nil {
+			firstErr = formatCmdErr("rustup check", res, err)
+		} else {
 			for _, line := range strings.Split(res.Stdout, "\n") {
 				m := rustupUpdateRe.FindStringSubmatch(strings.TrimSpace(line))
 				if len(m) != 4 {
 					continue
 				}
 				toolchain, cur, lat := m[1], m[2], m[3]
-				u := core.Update{
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           "rustup: " + toolchain,
@@ -89,16 +90,17 @@ func (p *CargoProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 					Homepage:       "https://www.rust-lang.org",
 					RepoURL:        "https://github.com/rust-lang/rust",
 					Metadata:       map[string]string{"kind": "rustup"},
-				}
-				u.Command = p.UpgradeCommand(u)
-				updates = append(updates, u)
+				})
 			}
 		}
 	}
 
 	// 2. Check installed Cargo crates if cargo-install-update is present.
 	if _, err := p.runner.LookPath("cargo-install-update"); err == nil {
-		if res, err := p.runner.Run(ctx, "cargo", "install-update", "-l"); err == nil {
+		res, err := p.runner.Run(ctx, "cargo", "install-update", "-l")
+		if err != nil && firstErr == nil {
+			firstErr = formatCmdErr("cargo install-update -l", res, err)
+		} else if err == nil {
 			for _, line := range strings.Split(res.Stdout, "\n") {
 				fields := strings.Fields(line)
 				// Format: Package Installed Latest Needs update
@@ -109,7 +111,7 @@ func (p *CargoProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 					name := fields[0]
 					cur := strings.TrimPrefix(fields[1], "v")
 					lat := strings.TrimPrefix(fields[2], "v")
-					u := core.Update{
+					updates = append(updates, core.Update{
 						ProviderID:     p.ID(),
 						ProviderName:   p.Name(),
 						Name:           name,
@@ -118,14 +120,15 @@ func (p *CargoProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) (
 						Bump:           semver.ClassifyBump(cur, lat),
 						Homepage:       "https://crates.io/crates/" + name,
 						Metadata:       map[string]string{"kind": "crate"},
-					}
-					u.Command = p.UpgradeCommand(u)
-					updates = append(updates, u)
+					})
 				}
 			}
 		}
 	}
 
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
 }
 
@@ -138,9 +141,4 @@ func (p *CargoProvider) UpgradeCommand(upd core.Update) []string {
 		return []string{"rustup", "update", target}
 	}
 	return []string{"cargo", "install-update", upd.Name}
-}
-
-func (p *CargoProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

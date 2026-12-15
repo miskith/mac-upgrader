@@ -23,7 +23,6 @@ func NewMiseProvider(runner detect.Runner) *MiseProvider {
 func (p *MiseProvider) ID() string              { return "mise" }
 func (p *MiseProvider) Name() string            { return "mise" }
 func (p *MiseProvider) Category() core.Category { return core.CategoryToolchain }
-func (p *MiseProvider) Description() string     { return "Polyglot runtimes and dev tools managed by mise" }
 
 func (p *MiseProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("mise")
@@ -46,7 +45,7 @@ func (p *MiseProvider) Detect(ctx context.Context) core.Detection {
 func (p *MiseProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	res, err := p.runner.Run(ctx, "mise", "outdated", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("mise outdated failed: %s", strings.TrimSpace(res.Stderr))
+		return nil, formatCmdErr("mise outdated", res, err)
 	}
 	stdout := strings.TrimSpace(res.Stdout)
 	if stdout == "" || stdout == "{}" {
@@ -71,25 +70,18 @@ func (p *MiseProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 		if info.Latest == "" || info.Current == info.Latest {
 			continue
 		}
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
 			CurrentVersion: info.Current,
 			LatestVersion:  info.Latest,
 			Bump:           semver.ClassifyBump(info.Current, info.Latest),
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
 
 func (p *MiseProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"mise", "upgrade", upd.Name}
-}
-
-func (p *MiseProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }

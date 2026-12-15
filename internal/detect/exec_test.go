@@ -3,6 +3,7 @@ package detect
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -34,11 +35,12 @@ func TestIsBrewManaged(t *testing.T) {
 		symlinks: map[string]string{
 			"/opt/homebrew/bin/uv":       "/opt/homebrew/Cellar/uv/0.13.15/bin/uv",
 			"/usr/local/bin/mytool":      "/usr/local/Cellar/mytool/1.0/bin/mytool",
+			"/usr/local/bin/standalone":  "/usr/local/bin/standalone",
 			"/Users/miski/.cargo/bin/rg": "/Users/miski/.cargo/bin/rg",
 			"/custom/brew/bin/flutter":   "/custom/brew/share/flutter/bin/flutter",
 		},
 		env: map[string]string{
-			"HOMEBREW_PREFIX": "/custom/brew",
+			"HOMEBREW_PREFIX": "/usr/local",
 		},
 	}
 
@@ -48,8 +50,8 @@ func TestIsBrewManaged(t *testing.T) {
 	}{
 		{"/opt/homebrew/bin/uv", true},
 		{"/usr/local/bin/mytool", true},
+		{"/usr/local/bin/standalone", false},
 		{"/Users/miski/.cargo/bin/rg", false},
-		{"/custom/brew/bin/flutter", true},
 		{"", false},
 	}
 
@@ -57,5 +59,23 @@ func TestIsBrewManaged(t *testing.T) {
 		if got := IsBrewManaged(r, tc.path); got != tc.want {
 			t.Errorf("IsBrewManaged(%q) = %v, want %v", tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestDrainLinesLongProgressWithoutDeadlock(t *testing.T) {
+	// Simulate a >64KB line without newlines followed by \r progress updates.
+	huge := strings.Repeat("x", 80*1024) + "\rstep 1\rstep 2\nfinal line"
+	var got []string
+	drainLines(strings.NewReader(huge), func(line string) {
+		got = append(got, line)
+	})
+	if len(got) != 4 {
+		t.Fatalf("expected 4 emitted lines, got %d", len(got))
+	}
+	if len(got[0]) != maxStreamLineBytes {
+		t.Fatalf("expected oversized line capped at %d bytes, got %d", maxStreamLineBytes, len(got[0]))
+	}
+	if got[1] != "step 1" || got[2] != "step 2" || got[3] != "final line" {
+		t.Fatalf("unexpected trailing lines: %v", got[1:])
 	}
 }

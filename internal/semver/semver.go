@@ -1,6 +1,7 @@
 package semver
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 
@@ -36,7 +37,7 @@ func Parse(raw string) (Version, bool) {
 
 	v := Version{Raw: raw}
 
-	// Strip cask comma build suffixes like "1.2.3,4567" or "1.2.3:4567".
+	// Strip cask comma/colon build suffixes like "1.2.3,4567" or "1.2.3:4567".
 	if idx := strings.IndexAny(s, ",:"); idx >= 0 {
 		s = s[:idx]
 	}
@@ -54,9 +55,11 @@ func Parse(raw string) (Version, bool) {
 
 	// Capture Homebrew revision (_1, _2).
 	if idx := strings.IndexByte(s, '_'); idx >= 0 {
-		if rev, err := strconv.Atoi(s[idx+1:]); err == nil {
-			v.Revision = rev
+		rev, err := parseStrictUint(s[idx+1:])
+		if err != nil {
+			return Version{}, false
 		}
+		v.Revision = rev
 		s = s[:idx]
 	}
 
@@ -67,7 +70,7 @@ func Parse(raw string) (Version, bool) {
 
 	nums := make([]int, len(parts))
 	for i, p := range parts {
-		n, err := parseLeadingInt(p)
+		n, err := parseStrictUint(p)
 		if err != nil {
 			return Version{}, false
 		}
@@ -88,33 +91,31 @@ func Parse(raw string) (Version, bool) {
 	return v, true
 }
 
-func parseLeadingInt(s string) (int, error) {
+func parseStrictUint(s string) (int, error) {
 	if s == "" {
 		return 0, strconv.ErrSyntax
 	}
-	end := 0
-	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
-		end++
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, strconv.ErrSyntax
+		}
 	}
-	if end == 0 {
-		return 0, strconv.ErrSyntax
-	}
-	return strconv.Atoi(s[:end])
+	return strconv.Atoi(s)
 }
 
 // Compare returns -1 if a < b, 0 if a == b, and 1 if a > b.
 func Compare(a, b Version) int {
-	if a.Major != b.Major {
-		return cmpInt(a.Major, b.Major)
+	if c := cmp.Compare(a.Major, b.Major); c != 0 {
+		return c
 	}
-	if a.Minor != b.Minor {
-		return cmpInt(a.Minor, b.Minor)
+	if c := cmp.Compare(a.Minor, b.Minor); c != 0 {
+		return c
 	}
-	if a.Patch != b.Patch {
-		return cmpInt(a.Patch, b.Patch)
+	if c := cmp.Compare(a.Patch, b.Patch); c != 0 {
+		return c
 	}
-	if a.Revision != b.Revision {
-		return cmpInt(a.Revision, b.Revision)
+	if c := cmp.Compare(a.Revision, b.Revision); c != 0 {
+		return c
 	}
 	// Stable release is newer than a prerelease of the same version.
 	if a.Prerelease == "" && b.Prerelease != "" {
@@ -123,40 +124,58 @@ func Compare(a, b Version) int {
 	if a.Prerelease != "" && b.Prerelease == "" {
 		return -1
 	}
-	return strings.Compare(a.Prerelease, b.Prerelease)
+	return comparePrerelease(a.Prerelease, b.Prerelease)
+}
+
+// comparePrerelease implements SemVer 2.0.0 §11.4 dot-separated identifier comparison
+// so numeric segments compare numerically (e.g. rc.10 > rc.2).
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	for i := 0; i < min(len(pa), len(pb)); i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, errA := parseStrictUint(pa[i])
+		nb, errB := parseStrictUint(pb[i])
+		if errA == nil && errB == nil {
+			if c := cmp.Compare(na, nb); c != 0 {
+				return c
+			}
+			continue
+		}
+		// Numeric identifiers have lower precedence than non-numeric identifiers.
+		if errA == nil && errB != nil {
+			return -1
+		}
+		if errA != nil && errB == nil {
+			return 1
+		}
+		return strings.Compare(pa[i], pb[i])
+	}
+	return cmp.Compare(len(pa), len(pb))
 }
 
 // ClassifyBump categorizes an upgrade from current to latest.
+// Downgrades, equal versions, and unparseable strings return BumpUnknown.
 func ClassifyBump(current, latest string) core.BumpType {
 	if strings.TrimSpace(current) == strings.TrimSpace(latest) {
 		return core.BumpUnknown
 	}
 	cur, okCur := Parse(current)
 	lat, okLat := Parse(latest)
-	if !okCur || !okLat {
+	if !okCur || !okLat || Compare(lat, cur) <= 0 {
 		return core.BumpUnknown
 	}
 
 	if lat.Major > cur.Major {
 		return core.BumpMajor
 	}
-	if lat.Major == cur.Major && lat.Minor > cur.Minor {
+	if lat.Minor > cur.Minor {
 		return core.BumpMinor
 	}
-	if lat.Major == cur.Major && lat.Minor == cur.Minor {
-		if lat.Patch > cur.Patch || lat.Revision > cur.Revision || (cur.Prerelease != "" && lat.Prerelease != cur.Prerelease) {
-			return core.BumpPatch
-		}
-	}
-	return core.BumpUnknown
-}
-
-func cmpInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+	return core.BumpPatch
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/miskith/mac-upgrader/internal/core"
 	"github.com/miskith/mac-upgrader/internal/selfinstall"
@@ -17,11 +18,7 @@ const (
 )
 
 func (m Model) innerWidth() int {
-	w := m.width - padX*2
-	if w < 44 {
-		return 44
-	}
-	return w
+	return max(44, m.width-padX*2)
 }
 
 // View renders a responsive full-viewport frame matching the live terminal size:
@@ -34,10 +31,7 @@ func (m Model) View() string {
 
 	headerH := lipgloss.Height(header)
 	helpH := lipgloss.Height(help)
-	bodyH := m.height - padY*2 - headerH - helpH - 2 // 1 blank line above body, 1 above footer
-	if bodyH < 5 {
-		bodyH = 5
-	}
+	bodyH := max(5, m.height-padY*2-headerH-helpH-2) // 1 blank line above body, 1 above footer
 
 	var body string
 	switch m.screen {
@@ -60,6 +54,7 @@ func (m Model) View() string {
 	bodyBlock := lipgloss.NewStyle().
 		Width(iw).
 		Height(bodyH).
+		MaxHeight(bodyH).
 		Render(body)
 
 	frame := lipgloss.JoinVertical(
@@ -73,8 +68,8 @@ func (m Model) View() string {
 
 	return lipgloss.NewStyle().
 		Padding(padY, padX).
-		Width(maxInt(m.width, iw+padX*2)).
-		Height(maxInt(m.height, headerH+bodyH+helpH+padY*2+2)).
+		Width(max(m.width, iw+padX*2)).
+		Height(max(m.height, headerH+bodyH+helpH+padY*2+2)).
 		Render(frame)
 }
 
@@ -100,19 +95,16 @@ func (m Model) renderHeader(iw int) string {
 	case ScreenSelectUpdates:
 		step = "Step 3/3 · Select packages to upgrade"
 	case ScreenUpgrading:
-		step = fmt.Sprintf("Upgrading (%d/%d)", minInt(m.upgradeIndex+1, len(m.upgradeQueue)), len(m.upgradeQueue))
+		step = fmt.Sprintf("Upgrading (%d/%d)", min(m.upgradeIndex+1, len(m.upgradeQueue)), len(m.upgradeQueue))
 	case ScreenSummary:
 		step = "Upgrade Summary"
 	}
 
-	right := m.theme.stepLabel.Render(step)
-	gap := iw - lipgloss.Width(left) - lipgloss.Width(right)
-	var topLine string
-	if gap >= 2 {
-		topLine = left + strings.Repeat(" ", gap) + right
-	} else {
-		topLine = left + "  " + right
-	}
+	leftW := lipgloss.Width(left)
+	availRight := max(8, iw-leftW-2)
+	right := m.theme.stepLabel.Render(truncate(step, availRight))
+	gap := iw - leftW - lipgloss.Width(right)
+	topLine := left + strings.Repeat(" ", max(2, gap)) + right
 
 	rule := m.theme.divider.Render(strings.Repeat("─", iw))
 	return topLine + "\n" + rule
@@ -198,7 +190,7 @@ func (m Model) renderInstallPrompt(iw int) string {
 		card.WriteString(m.theme.subtle.Render(m.spinner.View() + " Detecting package managers in background..."))
 	}
 
-	boxW := minInt(iw, maxInt(64, iw-4))
+	boxW := min(iw-2, max(62, iw-4))
 	return m.theme.promptBox.Width(boxW).Render(card.String())
 }
 
@@ -241,7 +233,7 @@ func (m Model) renderSelectProviders(iw, bodyH int) string {
 		reservedBottom += 2
 	}
 
-	maxRows := maxInt(3, bodyH-usedLines-reservedBottom-2)
+	maxRows := max(3, bodyH-usedLines-reservedBottom-2)
 	start, end := windowRange(m.providerCursor, len(visible), maxRows)
 
 	meta := fmt.Sprintf("%d detected · %d selected", len(m.availableProviders), selectedCount)
@@ -273,13 +265,13 @@ func (m Model) renderSelectProviders(iw, bodyH int) string {
 			box = m.theme.checkedBox.Render("[✓]")
 		}
 
-		name := fmt.Sprintf("%-*s", nameW, truncate(p.Name(), nameW))
+		name := padRight(truncate(p.Name(), nameW), nameW)
 		if row == m.providerCursor {
 			name = m.theme.selectedRow.Render(name)
 		}
 
-		cat := m.theme.providerTag.Render(fmt.Sprintf("%-*s", catW, truncate(string(p.Category()), catW)))
-		ver := m.theme.subtle.Render(fmt.Sprintf("%-*s", verW, truncate(det.Version, verW)))
+		cat := m.theme.providerTag.Render(padRight(truncate(string(p.Category()), catW), catW))
+		ver := m.theme.subtle.Render(padRight(truncate(det.Version, verW), verW))
 
 		line := fmt.Sprintf("%s%s %s %s %s", pointer, box, name, cat, ver)
 		if det.Note != "" && noteW > 12 {
@@ -307,12 +299,12 @@ func (m Model) renderSelectProviders(iw, bodyH int) string {
 func (m Model) renderChecking(iw, bodyH int) string {
 	var b strings.Builder
 	nameW := clampInt(iw/3, 22, 32)
-	maxErrW := maxInt(24, iw-nameW-20)
+	maxErrW := max(24, iw-nameW-20)
 
-	limit := minInt(len(m.checkStates), maxInt(3, bodyH))
+	limit := min(len(m.checkStates), max(3, bodyH))
 	for i := 0; i < limit; i++ {
 		cs := m.checkStates[i]
-		name := fmt.Sprintf("%-*s", nameW, truncate(cs.provider.Name(), nameW))
+		name := padRight(truncate(cs.provider.Name(), nameW), nameW)
 		if !cs.done {
 			b.WriteString(fmt.Sprintf("  %s %s %s\n", m.spinner.View(), name, m.theme.subtle.Render("checking...")))
 			continue
@@ -356,7 +348,7 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 		if len(m.checkErrors) > 0 {
 			b.WriteString("\n\n" + m.theme.warningText.Render("Some managers reported errors during scan:") + "\n")
 			for _, ce := range m.checkErrors {
-				b.WriteString(fmt.Sprintf("  • %s: %s\n", ce.ProviderName, truncate(ce.Error, maxInt(24, iw-len(ce.ProviderName)-8))))
+				b.WriteString(fmt.Sprintf("  • %s: %s\n", ce.ProviderName, truncate(ce.Error, max(24, iw-lipgloss.Width(ce.ProviderName)-8))))
 			}
 		}
 		return strings.TrimRight(b.String(), "\n")
@@ -397,13 +389,13 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 			inspectorStr = m.renderInspector(focused, iw)
 			usedBottom += lipgloss.Height(inspectorStr) + 1
 		} else if focused.Notes != nil && focused.Notes.HasBreaking && len(focused.Notes.Breaking) > 0 {
-			inlineCallout = m.theme.breakingWarn.Render("⚠ Breaking note: "+truncate(focused.Notes.Breaking[0], maxInt(30, iw-38))) +
+			inlineCallout = m.theme.breakingWarn.Render("⚠ Breaking note: "+truncate(focused.Notes.Breaking[0], max(30, iw-38))) +
 				" " + m.theme.subtle.Render("(press i for details)")
 			usedBottom += 2
 		}
 	}
 
-	maxRows := maxInt(3, bodyH-usedTop-usedBottom)
+	maxRows := max(3, bodyH-usedTop-usedBottom)
 	start, end := windowRange(m.updateCursor, len(visible), maxRows)
 
 	stats := fmt.Sprintf("%d updates (%d selected) · %d MAJOR · %d minor · %d patch",
@@ -430,11 +422,11 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 	}
 	b.WriteString("\n")
 
-	// Dynamic column widths scaling cleanly with terminal width.
+	// Dynamic column widths reserving space for bump badge and optional note hint.
 	provW := 13
-	verSideW := clampInt((iw-56)/4, 10, 18)
+	verSideW := clampInt((iw-68)/4, 9, 16)
 	verColW := verSideW*2 + 3
-	pkgW := clampInt(iw-provW-verColW-30, 16, 40)
+	pkgW := clampInt(iw-provW-verColW-38, 14, 38)
 
 	for row := start; row < end; row++ {
 		idx := visible[row]
@@ -451,15 +443,15 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 			box = m.theme.checkedBox.Render("[✓]")
 		}
 
-		provTag := m.theme.providerTag.Render(fmt.Sprintf("%-*s", provW, truncate(u.ProviderID, provW)))
-		pkgName := fmt.Sprintf("%-*s", pkgW, truncate(u.Name, pkgW))
+		provTag := m.theme.providerTag.Render(padRight(truncate(u.ProviderID, provW), provW))
+		pkgName := padRight(truncate(u.Name, pkgW), pkgW)
 		if row == m.updateCursor {
 			pkgName = m.theme.selectedRow.Render(pkgName)
 		}
 
 		oldV := truncate(u.CurrentVersion, verSideW)
 		newV := truncate(u.LatestVersion, verSideW)
-		verPlainLen := len(oldV) + 3 + len(newV)
+		verPlainLen := lipgloss.Width(oldV) + 3 + lipgloss.Width(newV)
 		verPad := ""
 		if verColW > verPlainLen {
 			verPad = strings.Repeat(" ", verColW-verPlainLen)
@@ -468,14 +460,19 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 
 		badge := m.theme.renderBumpBadge(u.Bump)
 
+		rowStr := fmt.Sprintf("%s%s %s %s %s %s", pointer, box, provTag, pkgName, verDiff, badge)
+
 		noteHint := ""
 		if m.loadingNotes[u.Key()] {
 			noteHint = " " + m.theme.subtle.Render(m.spinner.View()+" notes")
 		} else if u.Notes != nil && u.Notes.HasBreaking {
 			noteHint = " " + m.theme.breakingWarn.Render("⚠ breaking")
 		}
+		if noteHint != "" && lipgloss.Width(rowStr)+lipgloss.Width(noteHint) <= iw {
+			rowStr += noteHint
+		}
 
-		b.WriteString(fmt.Sprintf("%s%s %s %s %s %s%s\n", pointer, box, provTag, pkgName, verDiff, badge, noteHint))
+		b.WriteString(rowStr + "\n")
 	}
 
 	if len(visible) == 0 {
@@ -501,11 +498,11 @@ func (m Model) renderSelectUpdates(iw, bodyH int) string {
 
 func (m Model) renderInspector(u core.Update, iw int) string {
 	var body strings.Builder
-	contentW := maxInt(40, iw-4)
+	contentW := max(40, iw-4)
 
-	body.WriteString(m.theme.sectionHeader.Render(fmt.Sprintf("Release Notes · %s (%s → %s)", u.Name, u.CurrentVersion, u.LatestVersion)))
+	body.WriteString(m.theme.sectionHeader.Render(truncate(fmt.Sprintf("Release Notes · %s (%s → %s)", u.Name, u.CurrentVersion, u.LatestVersion), contentW)))
 	body.WriteString("\n")
-	body.WriteString(m.theme.subtle.Render("Command: " + strings.Join(u.Command, " ")))
+	body.WriteString(m.theme.subtle.Render(truncate("Command: "+strings.Join(u.Command, " "), contentW)))
 	body.WriteString("\n")
 
 	if m.loadingNotes[u.Key()] {
@@ -523,7 +520,7 @@ func (m Model) renderInspector(u core.Update, iw int) string {
 			body.WriteString(m.theme.subtle.Render(truncate(line, contentW)) + "\n")
 		}
 		if u.Notes.Error != "" {
-			body.WriteString("\n" + m.theme.subtle.Render("Info: "+u.Notes.Error))
+			body.WriteString("\n" + m.theme.subtle.Render(truncate("Info: "+u.Notes.Error, contentW)))
 		} else {
 			if len(u.Notes.Breaking) > 0 {
 				body.WriteString("\n" + m.theme.breakingWarn.Render("⚠ Potential Breaking Changes:") + "\n")
@@ -554,18 +551,18 @@ func (m Model) renderUpgrading(iw, bodyH int) string {
 		doneMap[i] = r
 	}
 
-	// Reserve roughly half of body height for queue, rest for live log stream.
-	maxQueueRows := minInt(len(m.upgradeQueue), maxInt(4, bodyH/2))
+	maxQueueRows := min(len(m.upgradeQueue), max(4, bodyH/2))
 	start, end := windowRange(m.upgradeIndex, len(m.upgradeQueue), maxQueueRows)
 
-	pkgW := clampInt(iw/4, 18, 34)
+	pkgW := clampInt(iw/4, 16, 32)
+	verW := clampInt((iw-pkgW-32)/2, 8, 16)
 	for i := start; i < end; i++ {
 		upd := m.upgradeQueue[i]
-		label := fmt.Sprintf("%-13s %-*s %s → %s",
-			truncate(upd.ProviderID, 13),
-			pkgW, truncate(upd.Name, pkgW),
-			upd.CurrentVersion,
-			upd.LatestVersion,
+		label := fmt.Sprintf("%s %s %s → %s",
+			padRight(truncate(upd.ProviderID, 13), 13),
+			padRight(truncate(upd.Name, pkgW), pkgW),
+			truncate(upd.CurrentVersion, verW),
+			truncate(upd.LatestVersion, verW),
 		)
 		if res, ok := doneMap[i]; ok {
 			if res.Success {
@@ -589,7 +586,7 @@ func (m Model) renderUpgrading(iw, bodyH int) string {
 	}
 
 	if len(m.upgradeLogs) > 0 {
-		availLogLines := maxInt(4, bodyH-(end-start)-4)
+		availLogLines := max(4, bodyH-(end-start)-4)
 		logStart := 0
 		if len(m.upgradeLogs) > availLogLines {
 			logStart = len(m.upgradeLogs) - availLogLines
@@ -646,15 +643,18 @@ func (m Model) renderSummary(iw, bodyH int) string {
 		if out == "" {
 			out = "(no command output captured)"
 		}
+		maxOutLines := max(3, min(10, bodyH/3))
+		cappedOut := capOutputLines(out, maxOutLines, iw-6)
 		errBox = m.theme.logBox.Width(iw - 2).Render(
-			m.theme.sectionHeader.Render("$ "+sel.Command) + "\n" + truncate(out, maxInt(240, iw*6)),
+			m.theme.sectionHeader.Render(truncate("$ "+sel.Command, iw-6)) + "\n" + cappedOut,
 		)
 		used += lipgloss.Height(errBox) + 1
 	}
 
-	maxRows := maxInt(3, bodyH-used)
+	maxRows := max(3, bodyH-used)
 	start, end := windowRange(m.summaryCursor, len(m.results), maxRows)
-	pkgW := clampInt(iw/4, 18, 34)
+	pkgW := clampInt(iw/4, 16, 32)
+	verW := clampInt((iw-pkgW-40)/2, 8, 16)
 
 	for i := start; i < end; i++ {
 		r := m.results[i]
@@ -666,17 +666,20 @@ func (m Model) renderSummary(iw, bodyH int) string {
 		if !r.Success {
 			icon = m.theme.errorText.Render("✗")
 		}
-		row := fmt.Sprintf("%s%s %-13s %-*s %s → %s  %s",
+		row := fmt.Sprintf("%s%s %s %s %s → %s  %s",
 			pointer,
 			icon,
-			truncate(r.Update.ProviderID, 13),
-			pkgW, truncate(r.Update.Name, pkgW),
-			r.Update.CurrentVersion,
-			r.Update.LatestVersion,
+			padRight(truncate(r.Update.ProviderID, 13), 13),
+			padRight(truncate(r.Update.Name, pkgW), pkgW),
+			truncate(r.Update.CurrentVersion, verW),
+			truncate(r.Update.LatestVersion, verW),
 			m.theme.subtle.Render(fmt.Sprintf("(%s)", r.Duration.Round(100*time.Millisecond))),
 		)
 		if !r.Success && r.Error != "" {
-			row += "  " + m.theme.errorText.Render(truncate(r.Error, maxInt(20, iw-pkgW-48)))
+			rem := iw - lipgloss.Width(row) - 2
+			if rem > 10 {
+				row += "  " + m.theme.errorText.Render(truncate(r.Error, rem))
+			}
 		}
 		b.WriteString(row + "\n")
 	}
@@ -688,14 +691,30 @@ func (m Model) renderSummary(iw, bodyH int) string {
 	if m.cleanupRunning {
 		b.WriteString("\n" + m.spinner.View() + " Running brew cleanup...\n")
 	} else if m.cleanupMessage != "" {
-		b.WriteString("\n" + m.theme.successText.Render(m.cleanupMessage) + "\n")
+		style := m.theme.successText
+		if m.cleanupErr {
+			style = m.theme.errorText
+		}
+		b.WriteString("\n" + style.Render(truncate(m.cleanupMessage, iw)) + "\n")
 	}
 
 	if m.opts.HistoryStore != nil && m.opts.HistoryStore.Path != "" && !m.opts.DryRun {
-		b.WriteString("\n" + m.theme.subtle.Render("History logged to "+m.opts.HistoryStore.Path))
+		b.WriteString("\n" + m.theme.subtle.Render(truncate("History logged to "+m.opts.HistoryStore.Path, iw)))
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func capOutputLines(s string, maxLines, maxWidth int) string {
+	rawLines := strings.Split(ansi.Strip(s), "\n")
+	if len(rawLines) > maxLines {
+		rawLines = rawLines[len(rawLines)-maxLines:]
+	}
+	out := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		out = append(out, truncate(l, maxWidth))
+	}
+	return strings.Join(out, "\n")
 }
 
 func windowRange(cursor, total, maxRows int) (int, int) {
@@ -714,11 +733,38 @@ func windowRange(cursor, total, maxRows int) (int, int) {
 	return start, end
 }
 
-func truncate(s string, max int) string {
-	if max <= 3 || len(s) <= max {
+// truncate truncates s to at most maxW display cells without splitting multi-byte UTF-8 runes.
+func truncate(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxW {
 		return s
 	}
-	return s[:max-1] + "…"
+	if maxW == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	curW := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if curW+rw > maxW-1 {
+			break
+		}
+		b.WriteRune(r)
+		curW += rw
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+// padRight pads s with trailing spaces to reach width display cells.
+func padRight(s string, width int) string {
+	w := lipgloss.Width(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
 }
 
 func clampInt(v, lo, hi int) int {
@@ -729,18 +775,4 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

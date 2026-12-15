@@ -32,7 +32,7 @@ func DefaultPath() string {
 		return filepath.Join(xdg, "mac-upgrader", "config.toml")
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
+	if err != nil || home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".config", "mac-upgrader", "config.toml")
@@ -54,22 +54,16 @@ func Load(path string) (Config, error) {
 	return Parse(string(data)), nil
 }
 
-// Parse parses a subset of TOML key-value configuration lines.
+// Parse parses a subset of TOML key-value configuration lines, including
+// single-line and multiline string arrays.
 func Parse(input string) Config {
 	cfg := Default()
 	scanner := bufio.NewScanner(strings.NewReader(input))
-	for scanner.Scan() {
-		line := stripComment(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "[") {
-			continue
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq < 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
 
+	var pendingKey string
+	var pendingBuf strings.Builder
+
+	apply := func(key, val string) {
 		switch key {
 		case "exclude":
 			cfg.Exclude = parseStringArray(val)
@@ -88,6 +82,42 @@ func Parse(input string) Config {
 				cfg.Concurrency = n
 			}
 		}
+	}
+
+	for scanner.Scan() {
+		line := stripComment(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		if pendingKey != "" {
+			pendingBuf.WriteString(" ")
+			pendingBuf.WriteString(line)
+			if strings.Contains(line, "]") {
+				apply(pendingKey, pendingBuf.String())
+				pendingKey = ""
+				pendingBuf.Reset()
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "[") {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+
+		if strings.HasPrefix(val, "[") && !strings.Contains(val, "]") {
+			pendingKey = key
+			pendingBuf.Reset()
+			pendingBuf.WriteString(val)
+			continue
+		}
+		apply(key, val)
 	}
 	return cfg
 }

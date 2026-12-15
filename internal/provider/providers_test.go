@@ -241,11 +241,11 @@ func TestFlutterAndDartProviders(t *testing.T) {
 func TestGemCargoMasMacOSMiseProviders(t *testing.T) {
 	r := newMockRunner()
 
-	// gem
+	// gem (including multi-version installed format)
 	r.paths["gem"] = "/usr/bin/gem"
-	r.outputs["gem outdated"] = detect.CmdResult{Stdout: "bundler (2.5.10 < 2.6.2)\n"}
+	r.outputs["gem outdated"] = detect.CmdResult{Stdout: "bundler (2.5.10 < 2.6.2)\nrake (13.0.6, 13.0.3 < 13.2.1)\n"}
 	gemUpdates, err := NewGemProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
-	if err != nil || len(gemUpdates) != 1 || gemUpdates[0].Name != "bundler" {
+	if err != nil || len(gemUpdates) != 2 || gemUpdates[0].Name != "bundler" || gemUpdates[1].Name != "rake" || gemUpdates[1].CurrentVersion != "13.0.6" {
 		t.Fatalf("unexpected gem updates: %+v err=%v", gemUpdates, err)
 	}
 
@@ -295,10 +295,82 @@ func TestFilterProvidersAndPins(t *testing.T) {
 	updates := []core.Update{
 		{ProviderID: "brew-formula", Name: "go"},
 		{ProviderID: "npm", Name: "npm"},
+		{ProviderID: "mas", Name: "Xcode", TargetID: "497799835"},
 		{ProviderID: "uv", Name: "ruff"},
 	}
-	unpinned := FilterPinnedUpdates(updates, []string{"npm:npm", "go"})
+	unpinned := FilterPinnedUpdates(updates, []string{"npm:npm", "mas:Xcode", "go"})
 	if len(unpinned) != 1 || unpinned[0].Name != "ruff" {
 		t.Fatalf("expected only ruff after pin filtering, got %+v", unpinned)
+	}
+}
+
+func TestPNPMYarnCorepackBunScopedPipxGHAndNPMError(t *testing.T) {
+	r := newMockRunner()
+
+	// npm error JSON envelope must surface an error, not "up to date".
+	r.paths["npm"] = "/usr/local/bin/npm"
+	r.outputs["npm outdated -g --json"] = detect.CmdResult{
+		Stdout:   `{"error":{"code":"ENOTFOUND","summary":"request failed"}}`,
+		ExitCode: 1,
+	}
+	r.errs["npm outdated -g --json"] = errors.New("exit status 1")
+	if _, err := NewNPMProvider(r).CheckUpdates(context.Background(), core.CheckOptions{}); err == nil {
+		t.Fatalf("expected error for npm error JSON payload")
+	}
+
+	// pnpm
+	r.paths["pnpm"] = "/usr/local/bin/pnpm"
+	r.outputs["pnpm outdated -g --format json"] = detect.CmdResult{
+		Stdout:   `{"turbo":{"current":"2.3.0","latest":"2.4.0"}}`,
+		ExitCode: 1,
+	}
+	r.errs["pnpm outdated -g --format json"] = errors.New("exit status 1")
+	pnpmUpd, err := NewPNPMProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(pnpmUpd) != 1 || pnpmUpd[0].Name != "turbo" {
+		t.Fatalf("unexpected pnpm updates: %+v err=%v", pnpmUpd, err)
+	}
+
+	// yarn Corepack shim must bail out without running yarn global dir.
+	r.paths["yarn"] = "/usr/local/bin/yarn"
+	r.outputs["yarn --version"] = detect.CmdResult{Stderr: "corepack error: ENOTFOUND"}
+	r.errs["yarn --version"] = errors.New("exit status 1")
+	r.errs["yarn global dir"] = errors.New("should not be called on corepack shim")
+	yarnUpd, err := NewYarnProvider(r).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(yarnUpd) != 0 {
+		t.Fatalf("expected corepack yarn shim to return 0 updates without error, got %+v err=%v", yarnUpd, err)
+	}
+
+	// bun with scoped npm package (@biomejs/biome).
+	r.paths["bun"] = "/Users/miski/.bun/bin/bun"
+	r.env["HOME"] = "/Users/miski"
+	r.outputs["bun --version"] = detect.CmdResult{Stdout: "1.1.0\n"}
+	r.files["/Users/miski/.bun/install/global/package.json"] = []byte(`{"dependencies":{"@biomejs/biome":"^1.9.0"}}`)
+	client := mockHTTPClient(map[string]string{
+		"https://api.github.com/repos/oven-sh/bun/releases/latest":    `{"tag_name":"bun-v1.2.0"}`,
+		"https://registry.npmjs.org/@biomejs%2Fbiome":                 `{"dist-tags":{"latest":"2.0.0"}}`,
+		"https://pypi.org/pypi/black/json":                            `{"info":{"version":"25.1.0","project_urls":{"Sponsor":"https://github.com/sponsors/psf","Repository":"https://github.com/psf/black"}}}`,
+		"https://api.github.com/repos/dlvhdr/gh-dash/releases/latest": `{"tag_name":"v4.1.0"}`,
+	})
+	bunUpd, err := NewBunProvider(r, client).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(bunUpd) != 2 {
+		t.Fatalf("expected 2 bun updates (runtime + scoped pkg), got %+v err=%v", bunUpd, err)
+	}
+
+	// pipx (also verifies deterministic PyPI repo lookup skipping /sponsors/).
+	r.paths["pipx"] = "/opt/homebrew/bin/pipx"
+	r.outputs["pipx list --json"] = detect.CmdResult{
+		Stdout: `{"venvs":{"black":{"metadata":{"main_package":{"package":"black","package_version":"24.10.0"}}}}}`,
+	}
+	pipxUpd, err := NewPipxProvider(r, client).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(pipxUpd) != 1 || pipxUpd[0].RepoURL != "https://github.com/psf/black" {
+		t.Fatalf("unexpected pipx updates: %+v err=%v", pipxUpd, err)
+	}
+
+	// gh extensions
+	r.paths["gh"] = "/opt/homebrew/bin/gh"
+	r.outputs["gh extension list"] = detect.CmdResult{Stdout: "gh dash\tdlvhdr/gh-dash\tv4.0.0\n"}
+	ghUpd, err := NewGHProvider(r, client).CheckUpdates(context.Background(), core.CheckOptions{})
+	if err != nil || len(ghUpd) != 1 || ghUpd[0].TargetID != "dash" {
+		t.Fatalf("unexpected gh updates: %+v err=%v", ghUpd, err)
 	}
 }

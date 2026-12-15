@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/miskith/mac-upgrader/internal/core"
 	"github.com/miskith/mac-upgrader/internal/detect"
@@ -25,7 +27,6 @@ func NewNPMProvider(runner detect.Runner) *NPMProvider {
 func (p *NPMProvider) ID() string              { return "npm" }
 func (p *NPMProvider) Name() string            { return "npm (global)" }
 func (p *NPMProvider) Category() core.Category { return core.CategoryJavaScript }
-func (p *NPMProvider) Description() string     { return "Globally installed npm packages" }
 
 func (p *NPMProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("npm")
@@ -45,10 +46,21 @@ func (p *NPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 	res, err := p.runner.Run(ctx, "npm", "outdated", "-g", "--json")
 	stdout := strings.TrimSpace(res.Stdout)
 	if stdout == "" {
-		if err != nil && res.ExitCode != 1 {
-			return nil, fmt.Errorf("npm outdated failed: %s", strings.TrimSpace(res.Stderr))
+		if err != nil && (res.ExitCode != 1 || strings.TrimSpace(res.Stderr) != "") {
+			return nil, formatCmdErr("npm outdated", res, err)
 		}
 		return nil, nil
+	}
+
+	// Detect npm JSON error payload (e.g. {"error": {"code": "ENOTFOUND", "summary": "..."}}).
+	var errEnvelope struct {
+		Error *struct {
+			Code    string `json:"code"`
+			Summary string `json:"summary"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(stdout), &errEnvelope) == nil && errEnvelope.Error != nil && (errEnvelope.Error.Code != "" || errEnvelope.Error.Summary != "") {
+		return nil, fmt.Errorf("npm outdated: %s (%s)", errEnvelope.Error.Summary, errEnvelope.Error.Code)
 	}
 
 	var parsed map[string]struct {
@@ -65,7 +77,7 @@ func (p *NPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 		if info.Latest == "" || info.Current == info.Latest {
 			continue
 		}
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
@@ -73,20 +85,13 @@ func (p *NPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 			LatestVersion:  info.Latest,
 			Bump:           semver.ClassifyBump(info.Current, info.Latest),
 			Homepage:       "https://www.npmjs.com/package/" + name,
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
 
 func (p *NPMProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"npm", "install", "-g", upd.Name + "@latest"}
-}
-
-func (p *NPMProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 // PNPMProvider manages global pnpm packages.
@@ -101,7 +106,6 @@ func NewPNPMProvider(runner detect.Runner) *PNPMProvider {
 func (p *PNPMProvider) ID() string              { return "pnpm" }
 func (p *PNPMProvider) Name() string            { return "pnpm (global)" }
 func (p *PNPMProvider) Category() core.Category { return core.CategoryJavaScript }
-func (p *PNPMProvider) Description() string     { return "Globally installed pnpm packages" }
 
 func (p *PNPMProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("pnpm")
@@ -120,12 +124,13 @@ func (p *PNPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 	res, err := p.runner.Run(ctx, "pnpm", "outdated", "-g", "--format", "json")
 	stdout := strings.TrimSpace(res.Stdout)
 	if stdout == "" || stdout == "{}" || stdout == "[]" {
-		if err != nil && res.ExitCode != 1 {
-			// pnpm exits non-zero when no global dir exists yet; treat as no updates.
+		if err != nil {
 			if strings.Contains(strings.ToLower(res.Stderr), "no global") || strings.Contains(strings.ToLower(res.Stderr), "enoent") {
 				return nil, nil
 			}
-			return nil, fmt.Errorf("pnpm outdated failed: %s", strings.TrimSpace(res.Stderr))
+			if res.ExitCode != 1 || strings.TrimSpace(res.Stderr) != "" {
+				return nil, formatCmdErr("pnpm outdated", res, err)
+			}
 		}
 		return nil, nil
 	}
@@ -143,7 +148,7 @@ func (p *PNPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 		if info.Latest == "" || info.Current == info.Latest {
 			continue
 		}
-		u := core.Update{
+		updates = append(updates, core.Update{
 			ProviderID:     p.ID(),
 			ProviderName:   p.Name(),
 			Name:           name,
@@ -151,20 +156,13 @@ func (p *PNPMProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			LatestVersion:  info.Latest,
 			Bump:           semver.ClassifyBump(info.Current, info.Latest),
 			Homepage:       "https://www.npmjs.com/package/" + name,
-		}
-		u.Command = p.UpgradeCommand(u)
-		updates = append(updates, u)
+		})
 	}
 	return updates, nil
 }
 
 func (p *PNPMProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"pnpm", "update", "-g", "--latest", upd.Name}
-}
-
-func (p *PNPMProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 // YarnProvider manages global Yarn Classic (1.x) packages.
@@ -179,7 +177,6 @@ func NewYarnProvider(runner detect.Runner) *YarnProvider {
 func (p *YarnProvider) ID() string              { return "yarn" }
 func (p *YarnProvider) Name() string            { return "Yarn (global)" }
 func (p *YarnProvider) Category() core.Category { return core.CategoryJavaScript }
-func (p *YarnProvider) Description() string     { return "Globally installed Yarn packages" }
 
 func (p *YarnProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("yarn")
@@ -205,17 +202,16 @@ func (p *YarnProvider) Detect(ctx context.Context) core.Detection {
 
 func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]core.Update, error) {
 	det := p.Detect(ctx)
-	if !det.Available {
+	if !det.Available || det.Version == "" {
 		return nil, nil
 	}
 	if v, ok := semver.Parse(det.Version); ok && v.Major >= 2 {
 		return nil, nil
 	}
 
-	// Find yarn global directory and run outdated there.
 	dirRes, err := p.runner.Run(ctx, "yarn", "global", "dir")
 	if err != nil {
-		return nil, nil
+		return nil, formatCmdErr("yarn global dir", dirRes, err)
 	}
 	globalDir := detect.FirstLine(dirRes.Stdout)
 	if globalDir == "" {
@@ -223,28 +219,45 @@ func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 	}
 	res, err := p.runner.Run(ctx, "yarn", "--cwd", globalDir, "outdated", "--json")
 	if strings.TrimSpace(res.Stdout) == "" {
-		if err != nil && res.ExitCode != 1 {
-			return nil, fmt.Errorf("yarn outdated failed: %s", strings.TrimSpace(res.Stderr))
+		if err != nil && (res.ExitCode != 1 || strings.TrimSpace(res.Stderr) != "") {
+			return nil, formatCmdErr("yarn outdated", res, err)
 		}
 		return nil, nil
 	}
 
 	var updates []core.Update
+	var sawTable bool
+	var yarnErrMsg string
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
-		var msg struct {
-			Type string `json:"type"`
-			Data struct {
-				Body [][]string `json:"body"`
-			} `json:"data"`
+		var header struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
 		}
-		if err := json.Unmarshal([]byte(line), &msg); err != nil || msg.Type != "table" {
+		if err := json.Unmarshal([]byte(line), &header); err != nil {
 			continue
 		}
-		for _, row := range msg.Data.Body {
+		if header.Type == "error" && yarnErrMsg == "" {
+			var errText string
+			if json.Unmarshal(header.Data, &errText) == nil && errText != "" {
+				yarnErrMsg = errText
+			}
+			continue
+		}
+		if header.Type != "table" {
+			continue
+		}
+		var table struct {
+			Body [][]string `json:"body"`
+		}
+		if err := json.Unmarshal(header.Data, &table); err != nil {
+			continue
+		}
+		sawTable = true
+		for _, row := range table.Body {
 			if len(row) < 4 {
 				continue
 			}
@@ -252,7 +265,7 @@ func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 			if lat == "" || cur == lat {
 				continue
 			}
-			u := core.Update{
+			updates = append(updates, core.Update{
 				ProviderID:     p.ID(),
 				ProviderName:   p.Name(),
 				Name:           name,
@@ -260,9 +273,15 @@ func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 				LatestVersion:  lat,
 				Bump:           semver.ClassifyBump(cur, lat),
 				Homepage:       "https://www.npmjs.com/package/" + name,
-			}
-			u.Command = p.UpgradeCommand(u)
-			updates = append(updates, u)
+			})
+		}
+	}
+	if !sawTable {
+		if yarnErrMsg != "" {
+			return nil, fmt.Errorf("yarn outdated: %s", yarnErrMsg)
+		}
+		if err != nil && res.ExitCode != 1 {
+			return nil, formatCmdErr("yarn outdated", res, err)
 		}
 	}
 	return updates, nil
@@ -270,11 +289,6 @@ func (p *YarnProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([
 
 func (p *YarnProvider) UpgradeCommand(upd core.Update) []string {
 	return []string{"yarn", "global", "add", upd.Name + "@latest"}
-}
-
-func (p *YarnProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
 
 // BunProvider manages Bun runtime updates (when not brew-managed) and global Bun packages.
@@ -290,7 +304,6 @@ func NewBunProvider(runner detect.Runner, client *http.Client) *BunProvider {
 func (p *BunProvider) ID() string              { return "bun" }
 func (p *BunProvider) Name() string            { return "Bun" }
 func (p *BunProvider) Category() core.Category { return core.CategoryJavaScript }
-func (p *BunProvider) Description() string     { return "Bun runtime and global packages" }
 
 func (p *BunProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("bun")
@@ -319,18 +332,32 @@ func (p *BunProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 	}
 
 	var updates []core.Update
+	var firstErr error
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
 	if !det.BrewManaged && det.Version != "" {
-		var rel struct {
-			TagName string `json:"tag_name"`
-			HTMLURL string `json:"html_url"`
-		}
-		if err := fetchJSON(ctx, p.client, "https://api.github.com/repos/oven-sh/bun/releases/latest", &rel); err == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var rel struct {
+				TagName string `json:"tag_name"`
+			}
+			if err := fetchJSON(ctx, p.client, "https://api.github.com/repos/oven-sh/bun/releases/latest", &rel); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
 			latest := strings.TrimPrefix(rel.TagName, "bun-v")
 			latest = strings.TrimPrefix(latest, "v")
 			curV, ok1 := semver.Parse(det.Version)
 			latV, ok2 := semver.Parse(latest)
 			if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
-				u := core.Update{
+				mu.Lock()
+				updates = append(updates, core.Update{
 					ProviderID:     p.ID(),
 					ProviderName:   p.Name(),
 					Name:           "bun (runtime)",
@@ -341,14 +368,13 @@ func (p *BunProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 					Homepage:       "https://bun.sh",
 					RepoURL:        "https://github.com/oven-sh/bun",
 					Metadata:       map[string]string{"kind": "self"},
-				}
-				u.Command = p.UpgradeCommand(u)
-				updates = append(updates, u)
+				})
+				mu.Unlock()
 			}
-		}
+		}()
 	}
 
-	// Check ~/.bun/install/global/package.json if present.
+	// Check ~/.bun/install/global/package.json concurrently if present.
 	home := p.runner.Env("HOME")
 	if home != "" {
 		pkgPath := filepath.Join(home, ".bun", "install", "global", "package.json")
@@ -357,35 +383,78 @@ func (p *BunProvider) CheckUpdates(ctx context.Context, _ core.CheckOptions) ([]
 				Dependencies map[string]string `json:"dependencies"`
 			}
 			if json.Unmarshal(raw, &pkgJSON) == nil {
+				sem := make(chan struct{}, 6)
 				for name, verSpec := range pkgJSON.Dependencies {
 					cur := strings.TrimLeft(verSpec, "^~>=< ")
-					var reg struct {
-						Version string `json:"version"`
-					}
-					if err := fetchJSON(ctx, p.client, "https://registry.npmjs.org/"+name+"/latest", &reg); err != nil {
-						continue
-					}
-					curV, ok1 := semver.Parse(cur)
-					latV, ok2 := semver.Parse(reg.Version)
-					if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
-						u := core.Update{
-							ProviderID:     p.ID(),
-							ProviderName:   p.Name(),
-							Name:           name,
-							CurrentVersion: cur,
-							LatestVersion:  reg.Version,
-							Bump:           semver.ClassifyBump(cur, reg.Version),
-							Homepage:       "https://www.npmjs.com/package/" + name,
-							Metadata:       map[string]string{"kind": "pkg"},
+					wg.Add(1)
+					go func(pkgName, current string) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+
+						latest, err := fetchNPMLatestVersion(ctx, p.client, pkgName)
+						if err != nil {
+							if !isNotFoundErr(err) {
+								mu.Lock()
+								if firstErr == nil {
+									firstErr = err
+								}
+								mu.Unlock()
+							}
+							return
 						}
-						u.Command = p.UpgradeCommand(u)
-						updates = append(updates, u)
-					}
+						if latest == "" {
+							return
+						}
+						curV, ok1 := semver.Parse(current)
+						latV, ok2 := semver.Parse(latest)
+						if ok1 && ok2 && semver.Compare(latV, curV) > 0 {
+							mu.Lock()
+							updates = append(updates, core.Update{
+								ProviderID:     p.ID(),
+								ProviderName:   p.Name(),
+								Name:           pkgName,
+								CurrentVersion: current,
+								LatestVersion:  latest,
+								Bump:           semver.ClassifyBump(current, latest),
+								Homepage:       "https://www.npmjs.com/package/" + pkgName,
+								Metadata:       map[string]string{"kind": "pkg"},
+							})
+							mu.Unlock()
+						}
+					}(name, cur)
 				}
 			}
 		}
 	}
+
+	wg.Wait()
+	if len(updates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
 	return updates, nil
+}
+
+func fetchNPMLatestVersion(ctx context.Context, client *http.Client, pkg string) (string, error) {
+	if strings.HasPrefix(pkg, "@") {
+		// Scoped packages do not support `/latest`; request abbreviated packument to avoid multi-MB downloads.
+		var packument struct {
+			DistTags map[string]string `json:"dist-tags"`
+		}
+		u := "https://registry.npmjs.org/" + url.PathEscape(pkg)
+		if err := fetchJSONWithAccept(ctx, client, u, "application/vnd.npm.install-v1+json", &packument); err != nil {
+			return "", err
+		}
+		return packument.DistTags["latest"], nil
+	}
+	var reg struct {
+		Version string `json:"version"`
+	}
+	u := "https://registry.npmjs.org/" + url.PathEscape(pkg) + "/latest"
+	if err := fetchJSON(ctx, client, u, &reg); err != nil {
+		return "", err
+	}
+	return reg.Version, nil
 }
 
 func (p *BunProvider) UpgradeCommand(upd core.Update) []string {
@@ -393,9 +462,4 @@ func (p *BunProvider) UpgradeCommand(upd core.Update) []string {
 		return []string{"bun", "upgrade"}
 	}
 	return []string{"bun", "update", "-g", "--latest", upd.Name}
-}
-
-func (p *BunProvider) Upgrade(ctx context.Context, upd core.Update, onOutput func(string)) error {
-	args := p.UpgradeCommand(upd)
-	return p.runner.RunStream(ctx, onOutput, args[0], args[1:]...)
 }
