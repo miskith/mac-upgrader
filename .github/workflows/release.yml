@@ -124,11 +124,14 @@ jobs:
           fi
 
       - name: Sync Formula to miskith/homebrew-tap (when HOMEBREW_TAP_TOKEN is configured)
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           TAG: ${{ github.ref_name }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping external tap sync."
+            exit 0
+          fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/miskith/homebrew-tap.git" dist/homebrew-tap
           mkdir -p dist/homebrew-tap/Formula
           cp Formula/mac-upgrader.rb dist/homebrew-tap/Formula/mac-upgrader.rb
