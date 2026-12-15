@@ -24,7 +24,9 @@ func NewCargoProvider(runner detect.Runner) *CargoProvider {
 func (p *CargoProvider) ID() string              { return "cargo" }
 func (p *CargoProvider) Name() string            { return "Rustup & Cargo" }
 func (p *CargoProvider) Category() core.Category { return core.CategoryLanguage }
-func (p *CargoProvider) Description() string     { return "Rust toolchains (rustup) and installed Cargo binaries" }
+func (p *CargoProvider) Description() string {
+	return "Rust toolchains (rustup) and installed Cargo binaries"
+}
 
 func (p *CargoProvider) Detect(ctx context.Context) core.Detection {
 	rustupPath, rustupErr := p.runner.LookPath("rustup")

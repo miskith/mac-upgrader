@@ -176,14 +176,34 @@ func (p *DartProvider) Detect(ctx context.Context) core.Detection {
 	if err != nil {
 		return core.Detection{Available: false}
 	}
-	res, _ := p.runner.Run(ctx, "dart", "--version")
-	ver := parseDartVersion(res.Stdout + "\n" + res.Stderr)
+	ver := p.readDartVersion(ctx, path)
 	return core.Detection{
 		Available:   true,
 		BinaryPath:  path,
 		Version:     ver,
 		BrewManaged: detect.IsBrewManaged(p.runner, path),
 	}
+}
+
+func (p *DartProvider) readDartVersion(ctx context.Context, binPath string) string {
+	// Fast, side-effect-free lookup when dart is bundled with Flutter or Dart SDK.
+	resolved := binPath
+	if r, err := p.runner.EvalSymlinks(binPath); err == nil && r != "" {
+		resolved = r
+	}
+	sdkRoot := filepath.Dir(filepath.Dir(resolved))
+	for _, candidate := range []string{
+		filepath.Join(sdkRoot, "bin", "cache", "dart-sdk", "version"),
+		filepath.Join(sdkRoot, "version"),
+	} {
+		if data, err := p.runner.ReadFile(candidate); err == nil {
+			if v := parseDartVersion(string(data)); v != "" {
+				return v
+			}
+		}
+	}
+	res, _ := p.runner.Run(ctx, "dart", "--version")
+	return parseDartVersion(res.Stdout + "\n" + res.Stderr)
 }
 
 func parseDartVersion(out string) string {

@@ -26,7 +26,9 @@ func NewPipxProvider(runner detect.Runner, client *http.Client) *PipxProvider {
 func (p *PipxProvider) ID() string              { return "pipx" }
 func (p *PipxProvider) Name() string            { return "pipx" }
 func (p *PipxProvider) Category() core.Category { return core.CategoryPython }
-func (p *PipxProvider) Description() string     { return "Isolated Python CLI applications installed via pipx" }
+func (p *PipxProvider) Description() string {
+	return "Isolated Python CLI applications installed via pipx"
+}
 
 func (p *PipxProvider) Detect(ctx context.Context) core.Detection {
 	path, err := p.runner.LookPath("pipx")

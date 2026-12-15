@@ -54,7 +54,9 @@ func NewBrewFormulaProvider(runner detect.Runner) *BrewFormulaProvider {
 func (p *BrewFormulaProvider) ID() string              { return "brew-formula" }
 func (p *BrewFormulaProvider) Name() string            { return "Homebrew Formulae" }
 func (p *BrewFormulaProvider) Category() core.Category { return core.CategorySystem }
-func (p *BrewFormulaProvider) Description() string     { return "CLI tools and libraries installed via Homebrew" }
+func (p *BrewFormulaProvider) Description() string {
+	return "CLI tools and libraries installed via Homebrew"
+}
 
 func (p *BrewFormulaProvider) Detect(ctx context.Context) core.Detection {
 	return detectBrew(ctx, p.runner)

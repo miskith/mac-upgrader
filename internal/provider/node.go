@@ -186,10 +186,13 @@ func (p *YarnProvider) Detect(ctx context.Context) core.Detection {
 	if err != nil {
 		return core.Detection{Available: false}
 	}
-	res, _ := p.runner.Run(ctx, "yarn", "--version")
+	res, runErr := p.runner.Run(ctx, "yarn", "--version")
 	ver := detect.FirstLine(res.Stdout)
 	note := ""
-	if v, ok := semver.Parse(ver); ok && v.Major >= 2 {
+	if runErr != nil && strings.Contains(strings.ToLower(res.Stderr), "corepack") {
+		note = "Corepack shim (Yarn not downloaded yet)"
+		ver = ""
+	} else if v, ok := semver.Parse(ver); ok && v.Major >= 2 {
 		note = "Yarn Berry (2+) has no global package store"
 	}
 	return core.Detection{
